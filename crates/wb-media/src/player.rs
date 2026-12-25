@@ -8,8 +8,8 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use crate::container::{read_index, Reader, RecordingKey, RecordingKeyring};
-use crate::store::{index_path, list_segments, list_segments_live, Segment};
-use crate::MediaFrame;
+use crate::store::{index_path, list_segments, list_segments_live, list_segments_live_near, Segment};
+use crate::{FrameKind, MediaFrame};
 
 pub struct Player {
     dirs: Vec<PathBuf>,
@@ -25,6 +25,11 @@ pub struct Player {
     anchor_pts: u64,
     seg_first_pts: u64,
     last_pts: u64,
+    /// Last video frame PTS seen in the current segment (used to align audio
+    /// frames whose hardware clock drifted away from the video encoder clock).
+    last_video_pts: Option<u64>,
+    /// Signed offset `raw_audio_pts - video_pts` in the current segment.
+    audio_offset_us: Option<i64>,
     done: bool,
 }
 
@@ -73,7 +78,18 @@ impl Player {
         now_wall_ms: u64,
         now: Instant,
     ) -> io::Result<Option<Player>> {
-        let segs = collect_live_segments(dirs, now_wall_ms);
+        // Fast path: check only the hour buckets around `start_ms` first so
+        // seeking doesn't stat thousands of files across the whole SD card.
+        let segs = if start_ms > 0 {
+            let near = collect_live_segments_near(dirs, start_ms, now_wall_ms);
+            if near.iter().any(|s| s.end_ms > start_ms && s.start_ms <= start_ms.saturating_add(15_000)) {
+                near
+            } else {
+                collect_live_segments(dirs, now_wall_ms)
+            }
+        } else {
+            collect_live_segments(dirs, now_wall_ms)
+        };
         Self::open_from_segments(dirs.to_vec(), true, segs, keyring, start_ms, speed, now)
     }
 
@@ -87,6 +103,13 @@ impl Player {
         now: Instant,
     ) -> io::Result<Option<Player>> {
         let Some(idx) = segs.iter().position(|s| s.end_ms > start_ms) else { return Ok(None) };
+        // If the caller asked for a specific wall time (> 0) that falls in a
+        // smart-retention gap (> 15 s before the next available segment), return
+        // NotFound instead of silently jumping ahead to an unrelated clip so the
+        // app can fall back to cloud playback or tell the user cleanly.
+        if start_ms > 0 && segs[idx].start_ms > start_ms.saturating_add(15_000) {
+            return Ok(None);
+        }
         let mut reader = Reader::open_sealed_keyring(&segs[idx].path, keyring.as_ref())?;
         let offset_us = start_ms.saturating_sub(segs[idx].start_ms) * 1000;
         let seg_first_pts = first_pts(&mut reader)?;
@@ -105,14 +128,71 @@ impl Player {
             anchor_pts: 0,
             seg_first_pts,
             last_pts: seg_first_pts,
+            last_video_pts: None,
+            audio_offset_us: None,
             done: false,
         };
         p.prime(now);
         Ok(Some(p))
     }
 
+    /// Align audio PTS onto the video clock when the camera's audio and video
+    /// hardware clocks have drifted apart (e.g. +11 s after days of uptime).
+    /// Records are written in real-time arrival order, so an audio frame adjacent
+    /// to a video frame belongs within ~20 ms of that video frame's PTS.
+    fn normalize(&mut self, mut f: MediaFrame) -> MediaFrame {
+        match f.kind {
+            FrameKind::Video => {
+                self.last_video_pts = Some(f.pts_us);
+                f
+            }
+            FrameKind::Audio => {
+                if let Some(v) = self.last_video_pts {
+                    let raw_diff = (f.pts_us as i128 - v as i128).clamp(i64::MIN as i128, i64::MAX as i128) as i64;
+                    let off = match self.audio_offset_us {
+                        Some(prev) => {
+                            let aligned = f.pts_us as i128 - prev as i128;
+                            if (aligned - v as i128).abs() > 500_000 {
+                                self.audio_offset_us = Some(raw_diff);
+                                raw_diff
+                            } else {
+                                prev
+                            }
+                        }
+                        None => {
+                            // Preserve exact timestamps when already within 250 ms;
+                            // compensate when the clocks have drifted further apart.
+                            let off = if raw_diff.abs() > 250_000 { raw_diff } else { 0 };
+                            self.audio_offset_us = Some(off);
+                            off
+                        }
+                    };
+                    if off != 0 {
+                        f.pts_us = (f.pts_us as i128 - off as i128).max(0) as u64;
+                    }
+                }
+                f
+            }
+        }
+    }
+
+    fn next_normalized(&mut self) -> Option<MediaFrame> {
+        self.reader.next_frame().map(|f| self.normalize(f))
+    }
+
     fn prime(&mut self, now: Instant) {
-        self.pending = self.reader.next_frame();
+        self.last_video_pts = None;
+        self.audio_offset_us = None;
+        // Start on the first video frame so `anchor_pts` is always on the video
+        // clock even if an audio record precedes it.
+        let mut first = self.reader.next_frame();
+        while let Some(f) = &first {
+            if f.kind == FrameKind::Video {
+                break;
+            }
+            first = self.reader.next_frame();
+        }
+        self.pending = first.map(|f| self.normalize(f));
         if let Some(f) = &self.pending {
             self.anchor_pts = f.pts_us;
             self.last_pts = f.pts_us;
@@ -168,8 +248,19 @@ impl Player {
                     }
                 }
                 Some(f) if self.due(f.pts_us) <= now => {
-                    self.last_pts = f.pts_us;
-                    self.pending = self.reader.next_frame();
+                    if f.kind == FrameKind::Video {
+                        self.last_pts = f.pts_us;
+                    }
+                    let next = self.next_normalized();
+                    // Guard against a corrupt/jumped PTS (> 5 s gap within a single
+                    // segment) freezing playback.
+                    if let Some(ref nf) = next {
+                        if nf.pts_us > self.last_pts.saturating_add(5_000_000) {
+                            self.anchor_pts = nf.pts_us;
+                            self.origin = now;
+                        }
+                    }
+                    self.pending = next;
                     return Some(f);
                 }
                 Some(f) => {
@@ -233,6 +324,20 @@ fn collect_live_segments(dirs: &[PathBuf], now_wall_ms: u64) -> Vec<Segment> {
     let mut seen: HashSet<u64> = HashSet::new();
     for d in dirs {
         for s in list_segments_live(d, now_wall_ms) {
+            if seen.insert(s.start_ms) {
+                out.push(s);
+            }
+        }
+    }
+    out.sort_by_key(|s| s.start_ms);
+    out
+}
+
+fn collect_live_segments_near(dirs: &[PathBuf], start_ms: u64, now_wall_ms: u64) -> Vec<Segment> {
+    let mut out = Vec::new();
+    let mut seen: HashSet<u64> = HashSet::new();
+    for d in dirs {
+        for s in list_segments_live_near(d, start_ms, now_wall_ms) {
             if seen.insert(s.start_ms) {
                 out.push(s);
             }
@@ -728,6 +833,50 @@ mod tests {
         std::thread::sleep(Duration::from_millis(50));
         assert!(!list_segments(&spool_dir).iter().any(|s| s.start_ms == first_start));
         drop(rec);
+    }
+
+    #[test]
+    fn gap_returns_none_instead_of_jumping() {
+        let dir = tmpdir("gap");
+        write_segment(&dir, 1_000_000, 5, 0);
+        write_segment(&dir, 1_600_000, 5, 0);
+        let now = Instant::now();
+        // Inside gap (1_200_000 is 400 s before the next segment): must return None, not jump.
+        assert!(Player::open(&dir, None, 1_200_000, 1.0, now).unwrap().is_none());
+        // Within 15 s pre-roll slack of the second segment: plays it.
+        assert!(Player::open(&dir, None, 1_590_000, 1.0, now).unwrap().is_some());
+    }
+
+    #[test]
+    fn drifted_audio_pts_does_not_stall_video() {
+        let dir = tmpdir("av-drift");
+        let start_ms = 1_798_000_000_000u64;
+        let path = dir.join(format!("{start_ms}-{}.wbrec", start_ms + 2_000));
+        let h = Header { h265: false, width: 1920, height: 1080, start_wall_ms: start_ms };
+        let mut w = Writer::new(File::create(&path).unwrap(), &h).unwrap();
+        let base_v = 350_000_000_000u64;
+        // Real T31 failure mode: audio clock drifted +11.3 seconds ahead of video clock.
+        let audio_drift = 11_320_000u64;
+        for i in 0..60u64 {
+            w.write(&MediaFrame::video(base_v + i * 33_333, i % 30 == 0, vec![i as u8; 100])).unwrap();
+            w.write(&MediaFrame::audio(base_v + audio_drift + i * 20_000, vec![0xAA; 40])).unwrap();
+        }
+        w.finish().unwrap();
+
+        let t0 = Instant::now();
+        let mut p = Player::open(&dir, None, start_ms, 1.0, t0).unwrap().unwrap();
+        let mut v_count = 0;
+        let mut a_count = 0;
+        for f in std::iter::from_fn(|| p.poll(t0 + Duration::from_millis(990))) {
+            match f.kind {
+                FrameKind::Video => v_count += 1,
+                FrameKind::Audio => a_count += 1,
+            }
+        }
+        // Without normalization, v_count was 1 (stalled 11.3 s on the first audio record).
+        assert_eq!(v_count, 30, "video must play at full 30 fps despite +11.3s audio PTS drift");
+        assert!(a_count >= 25, "audio must play alongside video, got {a_count}");
+        assert!(p.position_ms() < start_ms + 1_500, "position must not jump +11s: {}", p.position_ms() - start_ms);
     }
 
     #[test]

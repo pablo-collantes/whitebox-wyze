@@ -182,8 +182,8 @@ impl Peer {
                     out.push(PeerEvent::TalkAudio(d.data.to_vec()));
                 }
             }
-            Event::KeyframeRequest(_) => {
-                if self.watching {
+            Event::KeyframeRequest(req) => {
+                if self.wants_live() && Some(req.mid) == self.live_video.map(|(m, _)| m) {
                     out.push(PeerEvent::KeyframeRequest);
                 }
             }

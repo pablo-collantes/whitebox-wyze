@@ -1,6 +1,8 @@
 //! Push alerts: which paired phones to alert when motion starts, and the
-//! settings they sent us (sealed) to do it: an APNs token, a push key for
-//! this camera, a mode, and whether the phone is at home (its geofence).
+//! settings they sent us (sealed) to do it: an APNs token (or `direct`: no
+//! push service, so the alert goes over the phone's own hub socket), a push
+//! key for this camera, a mode, and whether the phone is at home (its
+//! geofence).
 //!
 //! "Smart" alerts are decided here, on the camera, so the relay never learns
 //! who is home: a phone in `away` mode isn't alerted while it is home, and in
@@ -176,7 +178,8 @@ impl Notify {
         let anyone_home = self.anyone_home(&paired);
         let mut out = Vec::new();
         for (id, e) in &self.devices {
-            if !paired(id) || e.settings.token.is_empty() || !wb_trust::push::valid_key(&e.settings.key) {
+            let reachable = !e.settings.token.is_empty() || e.settings.direct;
+            if !paired(id) || !reachable || !wb_trust::push::valid_key(&e.settings.key) {
                 continue;
             }
             let class_match = match labels {
@@ -226,6 +229,7 @@ mod tests {
             mode,
             images: true,
             classes: Vec::new(),
+            direct: false,
         }
     }
 
@@ -297,6 +301,9 @@ mod tests {
 
         n.token_gone("me");
         assert!(n.motion(Instant::now(), |_| true).is_empty());
+        // No token but `direct` (Android): alerted over its hub socket.
+        n.set("me", NotifySettings { token: String::new(), direct: true, ..settings(NotifyMode::Always) });
+        assert_eq!(ids(&n.motion(Instant::now(), |_| true)), ["me"]);
         n.retain(|_| false);
         assert!(Notify::load(Some(path)).entry("me").is_none());
         std::fs::remove_dir_all(&dir).unwrap();

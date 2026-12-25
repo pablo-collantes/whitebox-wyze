@@ -7,4 +7,9 @@ export type StorageStats = { local_used_bytes: number, local_budget_bytes: numbe
 /**
  * True when no SD card is mounted and footage is staging in a bounded RAM spool for cloud upload.
  */
-local_using_spool?: boolean, cloud_used_bytes: number, cloud_quota_bytes: number, cloud_segments: number, cloud_pending_uploads: number, cloud_oldest_ms?: number | null, cloud_newest_ms?: number | null, cloud_uploading?: boolean, cloud_last_error?: string | null, };
+local_using_spool?: boolean, cloud_used_bytes: number, cloud_quota_bytes: number, cloud_segments: number, cloud_pending_uploads: number, cloud_oldest_ms?: number | null, cloud_newest_ms?: number | null, cloud_uploading?: boolean, cloud_last_error?: string | null, 
+/**
+ * Where the cloud backup lives when it isn't the relay (self-hosted
+ * storage, `WB_CLOUD_SERVER`): apps read cloud history from this server.
+ */
+cloud_server?: string | null, };

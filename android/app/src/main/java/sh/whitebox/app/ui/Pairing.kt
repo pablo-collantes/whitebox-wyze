@@ -20,20 +20,24 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Error
@@ -96,39 +100,43 @@ fun Onboarding(app: WhiteboxApp) {
     var settingUp by remember { mutableStateOf(false) }
     var scanning by remember { mutableStateOf(false) }
     var pasting by remember { mutableStateOf(false) }
-    Column(
-        Modifier.fillMaxSize().statusBarsPadding().navigationBarsPadding().imePadding(),
-        horizontalAlignment = Alignment.CenterHorizontally,
-    ) {
-        Spacer(Modifier.weight(1f))
-        Image(
-            painterResource(R.drawable.ic_logo), contentDescription = null,
-            colorFilter = ColorFilter.tint(Color.White), modifier = Modifier.height(72.dp),
-        )
-        Spacer(Modifier.height(22.dp))
-        Text("Whitebox", fontSize = 34.sp, fontWeight = FontWeight.Bold)
-        Text(
-            "Your camera, end-to-end encrypted. Only phones you approve can watch it or control it.",
-            color = Secondary, textAlign = TextAlign.Center, modifier = Modifier.padding(horizontal = 32.dp, vertical = 8.dp),
-        )
-        Spacer(Modifier.weight(1f))
-        Column(Modifier.fillMaxWidth().padding(horizontal = 24.dp)) {
-            Text("This phone's name", fontSize = 13.sp, color = Secondary)
-            Spacer(Modifier.height(6.dp))
-            TextField(
-                value = model.deviceName, onValueChange = model::updateDeviceName, singleLine = true,
-                keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
-                shape = RoundedCornerShape(12.dp),
-                colors = TextFieldDefaults.colors(focusedIndicatorColor = Color.Transparent, unfocusedIndicatorColor = Color.Transparent),
-                modifier = Modifier.fillMaxWidth(),
+    // Scrolls when it doesn't fit (landscape, large text); otherwise the
+    // spacers keep the buttons at the bottom.
+    BoxWithConstraints(Modifier.fillMaxSize().statusBarsPadding().navigationBarsPadding().imePadding()) {
+        Column(
+            Modifier.verticalScroll(rememberScrollState()).fillMaxWidth().heightIn(min = maxHeight),
+            horizontalAlignment = Alignment.CenterHorizontally,
+        ) {
+            Spacer(Modifier.weight(1f))
+            Image(
+                painterResource(R.drawable.ic_logo), contentDescription = null,
+                colorFilter = ColorFilter.tint(Color.White), modifier = Modifier.height(72.dp),
+            )
+            Spacer(Modifier.height(22.dp))
+            Text("Whitebox", fontSize = 34.sp, fontWeight = FontWeight.Bold)
+            Text(
+                "Your camera, end-to-end encrypted. Only phones you approve can watch it or control it.",
+                color = Secondary, textAlign = TextAlign.Center, modifier = Modifier.padding(horizontal = 32.dp, vertical = 8.dp),
+            )
+            Spacer(Modifier.weight(1f))
+            Column(Modifier.fillMaxWidth().padding(horizontal = 24.dp)) {
+                Text("This phone's name", fontSize = 13.sp, color = Secondary)
+                Spacer(Modifier.height(6.dp))
+                TextField(
+                    value = model.deviceName, onValueChange = model::updateDeviceName, singleLine = true,
+                    keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
+                    shape = RoundedCornerShape(12.dp),
+                    colors = TextFieldDefaults.colors(focusedIndicatorColor = Color.Transparent, unfocusedIndicatorColor = Color.Transparent),
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            }
+            Spacer(Modifier.height(20.dp))
+            AddCameraButtons(Modifier.padding(horizontal = 24.dp), { settingUp = true }, { scanning = true }, { pasting = true })
+            Text(
+                "Already have a camera set up by someone else? Ask its owner for an invite.",
+                fontSize = 13.sp, color = Tertiary, textAlign = TextAlign.Center, modifier = Modifier.padding(horizontal = 32.dp, vertical = 20.dp),
             )
         }
-        Spacer(Modifier.height(20.dp))
-        AddCameraButtons(Modifier.padding(horizontal = 24.dp), { settingUp = true }, { scanning = true }, { pasting = true })
-        Text(
-            "Already have a camera set up by someone else? Ask its owner for an invite.",
-            fontSize = 13.sp, color = Tertiary, textAlign = TextAlign.Center, modifier = Modifier.padding(horizontal = 32.dp, vertical = 20.dp),
-        )
     }
     if (settingUp) SetupSheet(app) { settingUp = false }
     if (scanning) ScanSheet(app) { scanning = false }

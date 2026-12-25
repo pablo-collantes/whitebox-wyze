@@ -38,24 +38,18 @@ import androidx.compose.material.icons.filled.KeyboardArrowLeft
 import androidx.compose.material.icons.filled.KeyboardArrowRight
 import androidx.compose.material.icons.filled.KeyboardArrowUp
 import androidx.compose.material.icons.filled.Mic
-import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.PhotoCamera
 import androidx.compose.material.icons.filled.VisibilityOff
-import androidx.compose.material.icons.outlined.CenterFocusStrong
 import androidx.compose.material.icons.outlined.Contrast
-import androidx.compose.material.icons.outlined.CropFree
 import androidx.compose.material.icons.outlined.DarkMode
-import androidx.compose.material.icons.outlined.Group
 import androidx.compose.material.icons.outlined.GroupAdd
 import androidx.compose.material.icons.outlined.LightMode
 import androidx.compose.material.icons.outlined.Mic
 import androidx.compose.material.icons.outlined.PhotoLibrary
 import androidx.compose.material.icons.outlined.Settings
-import androidx.compose.material.icons.outlined.Terminal
 import androidx.compose.material.icons.outlined.VisibilityOff
 import androidx.compose.material3.Badge
 import androidx.compose.material3.BadgedBox
-import androidx.compose.material3.Checkbox
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -101,7 +95,6 @@ import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
-import androidx.core.content.edit
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
@@ -128,17 +121,15 @@ fun CameraScreen(app: WhiteboxApp, session: CameraSession, onBack: () -> Unit) {
     val prefs = app.model.prefs
     val scope = rememberCoroutineScope()
     val haptics = LocalHapticFeedback.current
-    var tab by remember { mutableStateOf(Tab.LIVE) }
+    // Opened from an alert: its recording, not live.
+    var tab by remember { mutableStateOf(if (session.showRecordings || session.mode == Mode.PLAYBACK) Tab.RECORDINGS else Tab.LIVE) }
     var fullscreen by remember { mutableStateOf(false) }
     var fill by remember { mutableStateOf(false) }
     var flash by remember { mutableStateOf(false) }
     var showDevices by remember { mutableStateOf(false) }
     var showPhotos by remember { mutableStateOf(false) }
     var showSettings by remember { mutableStateOf(false) }
-    var showDevMode by remember { mutableStateOf(false) }
-    var showStorage by remember { mutableStateOf(false) }
-    var menu by remember { mutableStateOf(false) }
-    var tagging by remember { mutableStateOf(prefs.getBoolean(Prefs.MOTION_TAGGING, true)) }
+    val tagging = remember { prefs.getBoolean(Prefs.MOTION_TAGGING, true) }
 
     DisposableEffect(session) {
         session.setWantsStream(true)
@@ -148,6 +139,20 @@ fun CameraScreen(app: WhiteboxApp, session: CameraSession, onBack: () -> Unit) {
             session.setWantsStream(false)
             if (app.alerts.watching == session.id) app.alerts.watching = null
         }
+    }
+    // What the camera list shows for this camera after leaving.
+    LaunchedEffect(session.status == Status.LIVE && session.mode == Mode.LIVE) {
+        if (session.status != Status.LIVE || session.mode != Mode.LIVE) return@LaunchedEffect
+        delay(1_000)
+        while (true) {
+            if (session.state?.privacy != true) session.keepLastFrame()
+            delay(10_000)
+        }
+    }
+    LaunchedEffect(session.showRecordings) {
+        if (!session.showRecordings) return@LaunchedEffect
+        tab = Tab.RECORDINGS
+        session.showRecordings = false
     }
     LaunchedEffect(tab) {
         if (tab == Tab.LIVE && session.mode == Mode.PLAYBACK) session.goLive()
@@ -202,47 +207,20 @@ fun CameraScreen(app: WhiteboxApp, session: CameraSession, onBack: () -> Unit) {
                 Row(Modifier.fillMaxWidth().statusBarsPadding().height(56.dp), verticalAlignment = Alignment.CenterVertically) {
                     IconButton(onClick = onBack) { Icon(Icons.AutoMirrored.Filled.ArrowBack, "Back") }
                     Text(session.name, fontWeight = FontWeight.SemiBold, fontSize = 18.sp, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
-                    IconButton(onClick = { showDevices = true }) {
-                        val waiting = session.pendingJoins.size
-                        BadgedBox(badge = { if (waiting > 0) Badge { Text("$waiting") } }) {
-                            Icon(if (waiting > 0) Icons.Outlined.GroupAdd else Icons.Outlined.Group, if (waiting > 0) "Devices, $waiting waiting" else "Devices")
+                    val waiting = session.pendingJoins.size
+                    if (waiting > 0) {
+                        IconButton(onClick = { showDevices = true }) {
+                            BadgedBox(badge = { Badge { Text("$waiting") } }) { Icon(Icons.Outlined.GroupAdd, "Devices, $waiting waiting") }
                         }
                     }
-                    Box {
-                        IconButton(onClick = { menu = true }) { Icon(Icons.Filled.MoreVert, "More") }
-                        DropdownMenu(menu, { menu = false }) {
-                            DropdownMenuItem(
-                                { Text("Motion Tagging") },
-                                {
-                                    tagging = !tagging
-                                    prefs.edit { putBoolean(Prefs.MOTION_TAGGING, tagging) }
-                                },
-                                leadingIcon = { Icon(Icons.Outlined.CropFree, null) },
-                                trailingIcon = { Checkbox(tagging, null) },
-                            )
-                            session.state?.tracking?.let { tracking ->
-                                DropdownMenuItem(
-                                    { Text("Motion Tracking") }, { session.setTracking(!tracking) },
-                                    leadingIcon = { Icon(Icons.Outlined.CenterFocusStrong, null) },
-                                    trailingIcon = { Checkbox(tracking, null) },
-                                )
-                            }
-                            DropdownMenuItem({ Text("Photos") }, { menu = false; showPhotos = true }, leadingIcon = { Icon(Icons.Outlined.PhotoLibrary, null) })
-                            DropdownMenuItem({ Text("Storage & Cloud") }, { menu = false; showStorage = true }, leadingIcon = { Icon(Icons.Outlined.Settings, null) })
-                            DropdownMenuItem({ Text("Settings") }, { menu = false; showSettings = true }, leadingIcon = { Icon(Icons.Outlined.Settings, null) })
-                            if (session.isOwner) {
-                                DropdownMenuItem(
-                                    { Text("Developer Mode") }, { menu = false; showDevMode = true },
-                                    leadingIcon = { Icon(Icons.Outlined.Terminal, null, tint = if (session.state?.devMode == true) Motion else Color.Unspecified) },
-                                )
-                            }
-                        }
-                    }
+                    IconButton(onClick = { showPhotos = true }) { Icon(Icons.Outlined.PhotoLibrary, "Photos") }
+                    IconButton(onClick = { showSettings = true }) { Icon(Icons.Outlined.Settings, "Camera Settings") }
                 }
             }
             VideoStage(
                 session, tagging, fill, { fill = !fill }, fullscreen, { fullscreen = it }, flash, takePhoto,
-                if (fullscreen) Modifier.fillMaxWidth().weight(1f) else Modifier.fillMaxWidth().aspectRatio(16f / 9f),
+                inRecordings = tab == Tab.RECORDINGS,
+                modifier = if (fullscreen) Modifier.fillMaxWidth().weight(1f) else Modifier.fillMaxWidth().aspectRatio(16f / 9f),
             )
             if (!fullscreen) {
                 SingleChoiceSegmentedButtonRow(Modifier.fillMaxWidth().padding(start = 16.dp, end = 16.dp, top = 14.dp, bottom = 4.dp)) {
@@ -265,9 +243,7 @@ fun CameraScreen(app: WhiteboxApp, session: CameraSession, onBack: () -> Unit) {
     }
     if (showDevices) DevicesSheet(app, session) { showDevices = false }
     if (showPhotos) PhotosSheet(app) { showPhotos = false }
-    if (showSettings) SettingsSheet(app) { showSettings = false }
-    if (showDevMode) DeveloperModeSheet(session) { showDevMode = false }
-    if (showStorage) StorageSettingsSheet(session) { showStorage = false }
+    if (showSettings) CameraSettingsSheet(app, session) { showSettings = false }
 }
 
 @Composable
@@ -284,8 +260,8 @@ private fun LivePanel(session: CameraSession, takePhoto: () -> Unit) {
                 session.setPrivacy(!on)
             }
         }
-        if (session.state?.ptz != null && !isPrivate) {
-            PtzPad(session, enabled = live)
+        if (session.hasPtz && !isPrivate) {
+            PtzPad(session, enabled = live && session.controlReady)
             Text("Tap or drag the pad, or swipe the picture to look around.", fontSize = 13.sp, color = Tertiary)
         }
         val s = session.stats

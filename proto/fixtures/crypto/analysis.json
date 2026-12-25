@@ -1,0 +1,37 @@
+{
+  "camera": "13RiWMbDTwUkdmRls7uVpA",
+  "epoch_key": "WlpaWlpaWlpaWlpaWlpaWlpaWlpaWlpaWlpaWlpaWlo",
+  "analysis": {
+    "bucket": 490152,
+    "updated_ms": 1764547300000,
+    "model": "yolo26m 1280",
+    "analyzed": [
+      [
+        1764547200000,
+        1764547260000
+      ]
+    ],
+    "events": [
+      {
+        "start_ms": 1764547210000,
+        "end_ms": 1764547224000,
+        "labels": [
+          "pet"
+        ],
+        "objects": [
+          "cat"
+        ],
+        "score": 0.5
+      }
+    ]
+  },
+  "envelope": {
+    "v": 1,
+    "camera": "13RiWMbDTwUkdmRls7uVpA",
+    "bucket": 490152,
+    "epoch": 1,
+    "updated_ms": 1764547300000,
+    "by": "pcPcPcPcPcPcPcPcPcPcPg",
+    "blob": "ISEhISEhISEhISEhjzPXFjDtqfIMwObThQidqAZcDPdH3msfHDBsFEHVdMcIVR-fNcOJc_NTWtBPIzdWb2DohE-pOYYkJ_X1bcb8xBoQoGZ52GgShbrrQwnrQtlC6JUocKJ8BJXhb6lDpdFs96yFgIG_3hb13njcb2TMSve0LvWQ4LtSwggk4TASZZswVnQvcoDITp9Hv3Fud6-Pvi_hSXB7ky1GtQow5rk5VLYZOi_TYXRJ-pCXBd4jy1do9wynEn7kXiXzGmH8W_-rIpT6oyW_2KJP6piAMtEV4BZgJIftFFaskt2irjiT0TL9i6gmYSKCRb5L"
+  }
+}

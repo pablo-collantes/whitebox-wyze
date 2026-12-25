@@ -134,6 +134,8 @@ fn clear_root(shadow: &str) -> Option<String> {
 }
 
 fn ssh(run: bool) -> Result<(), String> {
+    // dropbear outlives us: it must not keep the video hardware open.
+    wb_os::cloexec_inherited();
     let ok = Command::new("sh")
         .args([DROPBEAR, if run { "restart" } else { "stop" }])
         .stdout(Stdio::null())

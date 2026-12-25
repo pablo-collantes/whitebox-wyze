@@ -1,0 +1,16 @@
+[package]
+name = "wb-analyze"
+version = "0.1.0"
+edition.workspace = true
+description = "A computer as a paired device that reads the camera's cloud backups off the storage server's disk, so a larger detector can label them (web/selfhost/analyzer)."
+
+[dependencies]
+wb-loadgen = { path = "../wb-loadgen" }
+wb-proto = { path = "../wb-proto" }
+wb-trust = { path = "../wb-trust" }
+wb-media = { path = "../wb-media" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[lints]
+workspace = true

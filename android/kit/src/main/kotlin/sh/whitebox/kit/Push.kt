@@ -2,9 +2,13 @@
 // 32-byte key per camera and gives it to the camera sealed. iOS receives
 // alerts through APNs sealed with it; Android has no APNs token, so its alerts
 // come from the app's own hub connection instead (see the app's AlertService),
-// but the key still seals presence reports and opens push notes, and both are
-// checked here against wb-trust's vectors.
+// as `alert` sealed boxes. The key still seals presence reports and opens push
+// notes, and both are checked here against wb-trust's vectors. Alert pictures
+// are fetched from the relay and opened the same way on both.
 package sh.whitebox.kit
+
+import okhttp3.Request
+import java.io.IOException
 
 object PushBox {
     private fun aad(camera: String) = "whitebox.v2 push\u0000$camera".utf8()
@@ -40,6 +44,20 @@ object AlertImage {
     const val BLOB_SIZE = 12 + PADDED + 16
 
     private fun aad(camera: String, id: String, atMs: Long) = "whitebox.v2 alert-image\u0000$camera\u0000$id\u0000$atMs".utf8()
+
+    /** The sealed picture the relay keeps for 10 minutes. No signature (an
+     *  iPhone's notification extension can't sign), so anyone could fetch
+     *  it; only the alerted phones hold the key. Blocking. */
+    fun fetch(server: String, hubId: String, ref: AlertImageRef): ByteArray {
+        val url = Http.url(server, "api/alert-image").addQueryParameter("camera", hubId).addQueryParameter("id", ref.id).build()
+        Http.client.newCall(Request.Builder().url(url).build()).execute().use { resp ->
+            if (!resp.isSuccessful) throw IOException("alert picture: HTTP ${resp.code}")
+            val src = resp.body?.source() ?: throw IOException("alert picture: no body")
+            // Every blob is exactly BLOB_SIZE: don't read more than that.
+            if (src.request(BLOB_SIZE + 1L)) throw IOException("alert picture: too large")
+            return src.buffer.readByteArray()
+        }
+    }
 
     /** The JPEG in `blob`, if it is the picture of the alert from `camera` at `atMs`. */
     fun open(ref: AlertImageRef, camera: String, atMs: Long, blob: ByteArray): ByteArray {

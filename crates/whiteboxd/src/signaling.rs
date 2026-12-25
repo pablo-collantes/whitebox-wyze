@@ -503,15 +503,20 @@ impl Worker {
     }
 
     fn send_alerts(&mut self, ws: &mut Ws, p: PendingAlert, jpeg: Option<Vec<u8>>) -> Result<(), String> {
-        for f in self.alert_frames(p, jpeg) {
+        let (frames, direct) = self.alert_frames(p, jpeg);
+        for f in frames {
             Self::send_text(ws, f.encode())?;
+        }
+        for a in direct {
+            self.act(ws, a)?;
         }
         Ok(())
     }
 
     /// Push frames for `p`'s phones, after the sealed picture for the relay
-    /// (if there is one and any of them wants pictures).
-    fn alert_frames(&mut self, p: PendingAlert, jpeg: Option<Vec<u8>>) -> Vec<HubFrame> {
+    /// (if there is one and any of them wants pictures); and sealed alerts
+    /// for phones with no push service (`direct`), sent after the picture.
+    fn alert_frames(&mut self, p: PendingAlert, jpeg: Option<Vec<u8>>) -> (Vec<HubFrame>, Vec<Action>) {
         let (camera, name) = {
             let t = self.trust();
             let info = t.camera_info();
@@ -531,6 +536,7 @@ impl Worker {
             },
             None => None,
         };
+        let mut direct = Vec::new();
         for (device, e) in p.due {
             let img = img.clone().filter(|_| e.settings.images);
             let with = if img.is_some() { " with a picture" } else { "" };
@@ -542,6 +548,13 @@ impl Worker {
                 img,
                 labels: p.labels.clone(),
             };
+            if e.settings.token.is_empty() {
+                // No push service: the phone keeps its hub socket open for
+                // alerts (notify.rs only lets `direct` phones get here).
+                log::info!("notify: alerting {device}{with} directly");
+                direct.push(self.to_device(&device, SealedMsg::Alert { note }));
+                continue;
+            }
             match wb_trust::push::seal_note(&e.settings.key, &note) {
                 Ok(payload) => {
                     if p.labels.is_empty() {
@@ -556,14 +569,19 @@ impl Worker {
                 Err(err) => log::warn!("notify: sealing for {device}: {err}"),
             }
         }
-        frames
+        (frames, direct)
     }
 
     /// Alert settings from a paired device.
     fn on_notify(&mut self, device: &str, settings: wb_proto::NotifySettings) {
         match crate::notify::check(&settings) {
             Ok(()) => {
-                log::info!("notify: {device}: {:?}{}", settings.mode, if settings.token.is_empty() { " (no token)" } else { "" });
+                let how = match (settings.token.is_empty(), settings.direct) {
+                    (false, _) => "",
+                    (true, true) => " (direct)",
+                    (true, false) => " (no token)",
+                };
+                log::info!("notify: {device}: {:?}{how}", settings.mode);
                 self.notify.set(device, settings);
                 if let Some(blob) = self.pending_presence.remove(device) {
                     match self.notify.presence(device, &blob) {

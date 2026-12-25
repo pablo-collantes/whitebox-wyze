@@ -1,0 +1,22 @@
+# systemd user unit: ~/.config/systemd/user/whitebox-analyzer.service
+# Adjust the paths, then: systemctl --user enable --now whitebox-analyzer
+[Unit]
+Description=whitebox: label cloud backups with a larger detector (GPU)
+After=whitebox-cloud.service
+
+[Service]
+# Sets WB_CLOUD_DIR (and anything else analyze.py reads).
+EnvironmentFile=%h/.config/whitebox-cloud/env
+Environment=MODELS_DIR=%h/models
+WorkingDirectory=%h/code_folder/whitebox-wyze/web
+ExecStartPre=/usr/bin/mountpoint -q /mnt/data
+ExecStart=%h/.local/share/whitebox-analyzer/venv/bin/python selfhost/analyzer/analyze.py
+# Background work: the desktop comes first.
+Nice=10
+IOSchedulingClass=idle
+CPUWeight=20
+Restart=always
+RestartSec=60
+
+[Install]
+WantedBy=default.target

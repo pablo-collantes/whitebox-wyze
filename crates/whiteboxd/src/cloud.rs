@@ -66,12 +66,15 @@ pub struct CloudSync {
     spool_dir: Option<PathBuf>,
     spool_max_bytes: u64,
     uploaded_rx: Receiver<u64>,
+    /// Self-hosted storage address advertised to apps (`None`: the relay).
+    app_server: Option<String>,
 }
 
 impl CloudSync {
     #[allow(clippy::too_many_arguments)]
     pub fn spawn(
         server: String,
+        self_hosted: Option<(String, String)>,
         token: Option<String>,
         rec_dir: PathBuf,
         spool_dir: Option<(PathBuf, u64)>,
@@ -98,10 +101,16 @@ impl CloudSync {
         let worker_kr = keyring.clone();
         let worker_kr_path = keyring_path.clone();
         let worker_sp = sp_path.clone();
+        let (server, app_server) = match self_hosted {
+            Some((cam, app)) => (cam, Some(app)),
+            None => (server, None),
+        };
+        let self_hosted = app_server.is_some();
         thread::Builder::new().name("cloud-sync".into()).spawn(move || {
             wb_os::lower_thread_priority();
             let mut w = Worker::new(
                 server,
+                self_hosted,
                 token,
                 rec_dir,
                 worker_sp,
@@ -127,6 +136,7 @@ impl CloudSync {
                 spool_dir: sp_path,
                 spool_max_bytes: sp_max,
                 uploaded_rx,
+                app_server,
             },
             seg_tx,
         ))
@@ -196,6 +206,7 @@ impl CloudSync {
             cloud_newest_ms: c.newest_ms,
             cloud_uploading: c.uploading,
             cloud_last_error: c.last_error,
+            cloud_server: self.app_server.clone(),
         }
     }
 }
@@ -294,6 +305,10 @@ struct CloudListObj {
 
 struct Worker {
     http: HttpClient,
+    /// Uploading to self-hosted storage, which learns the paired devices from
+    /// us (`PUT /api/cloud/devices`) rather than from the relay's hub.
+    self_hosted: bool,
+    devices_dirty: bool,
     rec_dir: PathBuf,
     spool_dir: Option<PathBuf>,
     spool_max_bytes: u64,
@@ -327,6 +342,7 @@ impl Worker {
     #[allow(clippy::too_many_arguments)]
     fn new(
         server: String,
+        self_hosted: bool,
         token: Option<String>,
         rec_dir: PathBuf,
         spool_dir: Option<PathBuf>,
@@ -342,6 +358,8 @@ impl Worker {
         let quota_bytes = cfg.cloud_max_mb.saturating_mul(1024 * 1024);
         Self {
             http: HttpClient::new(server, token, trust.clone()),
+            self_hosted,
+            devices_dirty: self_hosted,
             rec_dir,
             spool_dir,
             spool_max_bytes,
@@ -376,6 +394,10 @@ impl Worker {
 
             let active = self.cfg.cloud_enabled && self.cfg.cloud_mode != CloudMode::Off;
             if !active {
+                // A revoked device must lose access to stored history even while backups are off.
+                if let Err(e) = self.sync_devices() {
+                    log::warn!("cloud: {e}");
+                }
                 let _ = self.flush_dirty_manifests(true);
                 self.publish_snapshot(0, false);
                 match rx.recv_timeout(Duration::from_secs(10)) {
@@ -430,6 +452,7 @@ impl Worker {
             }
             Cmd::DevicesChanged => {
                 self.keyring_dirty = true;
+                self.devices_dirty = self.self_hosted;
                 self.backoff_until = None;
             }
         }
@@ -447,7 +470,9 @@ impl Worker {
             self.quota_dirty = false;
         }
 
-        // 2. Publish HPKE-wrapped E2E keyring if devices or epochs changed.
+        // 2. Tell self-hosted storage who may read (the relay's hub already knows),
+        //    then publish the HPKE-wrapped E2E keyring if devices or epochs changed.
+        self.sync_devices()?;
         if self.keyring_dirty {
             let (id, recipients) = {
                 let t = self.trust.lock().unwrap_or_else(|p| p.into_inner());
@@ -505,6 +530,20 @@ impl Worker {
         Ok(pending_count > 1)
     }
 
+    /// Self-hosted storage only: publish the paired devices' signing keys, so it
+    /// can check the apps' cloud tokens the way the relay's hub does.
+    fn sync_devices(&mut self) -> Result<(), String> {
+        if !self.devices_dirty {
+            return Ok(());
+        }
+        let devices = self.trust.lock().unwrap_or_else(|p| p.into_inner()).hub_devices();
+        let body = serde_json::json!({ "devices": devices }).to_string();
+        let _: serde_json::Value = self.http.json_request("PUT", "/api/cloud/devices", Some(body.as_bytes()), &[])?;
+        log::info!("cloud: published {} paired device(s) to self-hosted storage", devices.len());
+        self.devices_dirty = false;
+        Ok(())
+    }
+
     fn spool_pressure(&self) -> bool {
         let Some(sp) = &self.spool_dir else { return false };
         if self.spool_max_bytes == 0 || !sp.is_dir() {
@@ -526,14 +565,45 @@ impl Worker {
     }
 
     fn sync_inventory(&mut self) -> Result<(), String> {
-        let resp: CloudListResp = self.http.json_request("GET", "/api/cloud/list", None, &[])?;
-        self.used_bytes = resp.used_bytes;
-        self.quota_bytes = resp.quota_bytes;
+        let prev_kf: HashMap<u64, Vec<[u64; 2]>> = self
+            .cloud_segs
+            .iter()
+            .filter(|(_, r)| !r.kf.is_empty())
+            .map(|(&s, r)| (s, r.kf.clone()))
+            .collect();
+
+        let mut all_objects: Vec<CloudListObj> = Vec::new();
+        let mut seen_keys: HashSet<String> = HashSet::new();
+        let mut after_ms: Option<u64> = None;
+        let mut after_key: Option<String> = None;
+        const PAGE_LIMIT: usize = 5000;
+        for _ in 0..32 {
+            let uri = match (after_ms, &after_key) {
+                (Some(ms), Some(k)) => format!("/api/cloud/list?limit={PAGE_LIMIT}&after_ms={ms}&after_key={k}"),
+                _ => format!("/api/cloud/list?limit={PAGE_LIMIT}"),
+            };
+            let resp: CloudListResp = self.http.json_request("GET", &uri, None, &[])?;
+            self.used_bytes = resp.used_bytes;
+            self.quota_bytes = resp.quota_bytes;
+            let page_len = resp.objects.len();
+            let mut added = 0usize;
+            for o in resp.objects {
+                after_ms = Some(o.start_ms);
+                after_key = Some(o.key.clone());
+                if seen_keys.insert(o.key.clone()) {
+                    all_objects.push(o);
+                    added += 1;
+                }
+            }
+            if page_len < PAGE_LIMIT || added == 0 {
+                break;
+            }
+        }
         self.cloud_segs.clear();
 
         let mut idx_map: HashMap<u64, (String, u64)> = HashMap::new();
         let mut thm_map: HashMap<u64, (String, u64)> = HashMap::new();
-        for o in &resp.objects {
+        for o in &all_objects {
             match o.kind.as_str() {
                 "idx" => {
                     idx_map.insert(o.start_ms, (o.key.clone(), o.bytes));
@@ -548,7 +618,7 @@ impl Worker {
         let events = store::list_events(&self.rec_dir);
         let policy = cloud_retention_policy(&self.cfg);
         let mut raw_segs = Vec::new();
-        for o in &resp.objects {
+        for o in &all_objects {
             if o.kind == "seg" {
                 raw_segs.push(Segment {
                     start_ms: o.start_ms,
@@ -562,11 +632,12 @@ impl Worker {
         let classified = classify_segments(&raw_segs, &events, &policy);
         let class_by_start: HashMap<u64, SegmentClass> = classified.into_iter().map(|t| (t.seg.start_ms, t.class)).collect();
 
-        for o in resp.objects {
+        for o in all_objects {
             if o.kind == "seg" {
                 let (idx_key, idx_bytes) = idx_map.remove(&o.start_ms).map(|(k, b)| (Some(k), b)).unwrap_or((None, 0));
                 let (thm_key, thm_bytes) = thm_map.remove(&o.start_ms).map(|(k, b)| (Some(k), b)).unwrap_or((None, 0));
                 let class = class_by_start.get(&o.start_ms).copied().unwrap_or(SegmentClass::Idle);
+                let kf = prev_kf.get(&o.start_ms).cloned().unwrap_or_default();
                 self.cloud_segs.insert(
                     o.start_ms,
                     CloudSegRecord {
@@ -580,7 +651,7 @@ impl Worker {
                         seg_key: o.key,
                         idx_key,
                         thm_key,
-                        kf: Vec::new(),
+                        kf,
                     },
                 );
             }
@@ -679,19 +750,29 @@ impl Worker {
             .map(|(pts, off)| [pts, off])
             .collect();
 
-        let mut thm_key = None;
-        let mut thm_bytes = 0u64;
-        if thm_local.is_file() && thm_local.metadata().map(|m| m.len()).unwrap_or(0) > 32 {
-            let k = format!("segs/{bucket}/{}.wbthm", seg.start_ms);
-            let resp = self.put_file(&k, &thm_local, "thm", epoch, seg.start_ms, seg.end_ms)?;
-            thm_bytes = resp.bytes;
-            thm_key = Some(k);
-        }
-
+        // Upload the `.wbrec` segment FIRST so a quota failure (HTTP 507) never
+        // leaves orphaned `.wbthm` files eating up quota on the server.
         let seg_key = format!("segs/{bucket}/{}-{}.wbrec", seg.start_ms, seg.end_ms);
         let resp = self.put_file(&seg_key, &seg.path, "seg", epoch, seg.start_ms, seg.end_ms)?;
         self.used_bytes = resp.used_bytes;
         self.quota_bytes = resp.quota_bytes;
+
+        let mut thm_key = None;
+        let mut thm_bytes = 0u64;
+        if thm_local.is_file() && thm_local.metadata().map(|m| m.len()).unwrap_or(0) > 32 {
+            let k = format!("segs/{bucket}/{}.wbthm", seg.start_ms);
+            match self.put_file(&k, &thm_local, "thm", epoch, seg.start_ms, seg.end_ms) {
+                Ok(tresp) => {
+                    thm_bytes = tresp.bytes;
+                    thm_key = Some(k);
+                    self.used_bytes = tresp.used_bytes;
+                    self.quota_bytes = tresp.quota_bytes;
+                }
+                Err(e) => {
+                    log::warn!("cloud: thumbnail upload failed for {}: {e}", seg.start_ms);
+                }
+            }
+        }
 
         let bucket_was_empty = self
             .cloud_segs
@@ -909,12 +990,26 @@ impl Worker {
         if self.cloud_segs.is_empty() {
             return Ok(());
         }
+        let ordered: Vec<CloudSegRecord> = self.cloud_segs.values().cloned().collect();
+        let tracked_sum: u64 = ordered.iter().map(|r| r.total_bytes()).sum();
+        // If server-side pruning removed a large chunk of segments, re-sync our view.
+        if tracked_sum > self.used_bytes.saturating_add(64 * 1024 * 1024) {
+            if let Ok(()) = self.sync_inventory() {
+                return Ok(());
+            }
+        }
+        // Account for manifests, keyring, orphaned thumbnails, and any unlisted
+        // objects reported in the server's authoritative `used_bytes`, so we never
+        // deadlock on HTTP 507 when `tracked_sum` is slightly below the quota cap.
+        let overhead = self.used_bytes.saturating_sub(tracked_sum);
         let cfg_max = self.cfg.cloud_max_mb.saturating_mul(1024 * 1024);
-        let cap = cfg_max.min(self.quota_bytes).saturating_sub(incoming_bytes);
+        let cap = cfg_max
+            .min(self.quota_bytes)
+            .saturating_sub(incoming_bytes)
+            .saturating_sub(overhead);
         let pins = store::load_pins(&self.rec_dir);
         let policy = cloud_retention_policy(&self.cfg);
 
-        let ordered: Vec<CloudSegRecord> = self.cloud_segs.values().cloned().collect();
         let tracked: Vec<TrackedSegment> = ordered
             .iter()
             .map(|r| TrackedSegment {
@@ -1255,4 +1350,71 @@ fn read_chunked<R: BufRead>(r: &mut R) -> io::Result<Vec<u8>> {
         let _ = r.read_exact(&mut crlf);
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod selfhost_tests {
+    //! The camera's HTTP client against the self-hosted storage server
+    //! (web/selfhost). Needs Node 22+: `cargo test -p whiteboxd selfhost -- --ignored`.
+    use super::*;
+
+    #[test]
+    #[ignore = "starts web/selfhost/server.ts with node"]
+    fn talks_to_selfhosted_storage() {
+        let dir = std::env::temp_dir().join(format!("wb-selfhost-rs-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let trust: SharedTrust = Arc::new(Mutex::new(wb_trust::Trust::new(wb_trust::Identity::generate(), "Test", None).unwrap()));
+        let camera = trust.lock().unwrap().identity().id();
+        let port = 20000 + (std::process::id() % 20000) as u16;
+        let server = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../web/selfhost/server.ts");
+        let mut child = std::process::Command::new("node")
+            .arg(server)
+            .env("WB_CLOUD_DIR", &dir)
+            .env("WB_CLOUD_LISTEN", format!("127.0.0.1:{port}"))
+            .env("WB_CLOUD_CAMERAS", &camera)
+            .env("WB_CLOUD_RESERVE_MB", "1")
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .expect("node");
+        let http = HttpClient::new(format!("http://127.0.0.1:{port}"), None, trust.clone());
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let mut tries = 0;
+            let quota: CloudQuotaResp = loop {
+                let body = serde_json::json!({ "quota_bytes": 300u64 << 30 }).to_string();
+                match http.json_request("PUT", "/api/cloud/quota", Some(body.as_bytes()), &[]) {
+                    Ok(q) => break q,
+                    Err(_) if tries < 50 => {
+                        tries += 1;
+                        thread::sleep(Duration::from_millis(100));
+                    }
+                    Err(e) => panic!("{e}"),
+                }
+            };
+            assert_eq!(quota.quota_bytes, 100 << 30, "capped at 100 GiB");
+
+            let devices = trust.lock().unwrap().hub_devices();
+            let body = serde_json::json!({ "devices": devices }).to_string();
+            let _: serde_json::Value = http.json_request("PUT", "/api/cloud/devices", Some(body.as_bytes()), &[]).unwrap();
+
+            let seg = dir.join("seg.wbrec");
+            std::fs::write(&seg, vec![0x5au8; 2 * 1024 * 1024 + 17]).unwrap();
+            let headers = [("X-WB-Kind", "seg"), ("X-WB-Epoch", "0"), ("X-WB-Start", "1000"), ("X-WB-End", "61000")];
+            let put: CloudPutResp = http.put_file("/api/cloud/object?key=0/1000.wbrec", &seg, &headers).map_err(|e| e.to_string()).unwrap();
+            assert_eq!(put.bytes, 2 * 1024 * 1024 + 17);
+
+            let list: CloudListResp = http.json_request("GET", "/api/cloud/list", None, &[]).unwrap();
+            assert_eq!(list.objects.len(), 1);
+            assert_eq!(list.objects[0].key, "0/1000.wbrec");
+
+            let body = serde_json::json!({ "keys": ["0/1000.wbrec"] }).to_string();
+            let del: CloudDeleteResp = http.json_request("POST", "/api/cloud/delete", Some(body.as_bytes()), &[]).unwrap();
+            assert_eq!(del.used_bytes, 0);
+        }));
+        let _ = child.kill();
+        let _ = child.wait();
+        let _ = std::fs::remove_dir_all(&dir);
+        if let Err(e) = result {
+            std::panic::resume_unwind(e);
+        }
+    }
 }

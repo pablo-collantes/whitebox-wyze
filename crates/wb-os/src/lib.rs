@@ -187,6 +187,27 @@ pub fn fs_space(path: &std::path::Path) -> io::Result<FsSpace> {
     Ok(FsSpace { total: st.f_blocks as u64 * frsize, avail: st.f_bavail as u64 * frsize })
 }
 
+// ─────────────────────── inherited handles ──────────────────────
+
+/// Mark every open fd from 3 up close-on-exec, before starting a program
+/// that outlives us (dropbear). The vendor libraries open the ISP and
+/// encoder nodes without `O_CLOEXEC`; a server started while they are open
+/// would hold them after we exit, and the next whiteboxd would find the
+/// video hardware "in use" (wb-device-t31 owners.rs) until a reboot.
+pub fn cloexec_inherited() {
+    let Ok(dir) = std::fs::read_dir("/proc/self/fd") else { return };
+    let fds: Vec<RawFd> = dir.flatten().filter_map(|e| e.file_name().to_str()?.parse().ok()).filter(|&fd| fd > 2).collect();
+    for fd in fds {
+        // SAFETY: F_GETFD/F_SETFD only change this fd's flags; a closed fd just fails.
+        unsafe {
+            let flags = libc::fcntl(fd, libc::F_GETFD);
+            if flags >= 0 && flags & libc::FD_CLOEXEC == 0 {
+                libc::fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC);
+            }
+        }
+    }
+}
+
 // ──────────────────── allocation-failure probe ──────────────────
 
 /// Global allocator that refuses absurd requests (≥ [`HUGE_ALLOC`]) and, before
@@ -374,5 +395,31 @@ impl Drop for InstanceLock {
     fn drop(&mut self) {
         // SAFETY: we own fd.
         unsafe { libc::close(self.fd) };
+    }
+}
+
+#[cfg(test)]
+mod cloexec_tests {
+    use std::os::fd::AsRawFd;
+
+    #[test]
+    fn marks_inherited_fds_close_on_exec() {
+        // A pipe opened without O_CLOEXEC, as the vendor libraries open devices.
+        let mut fds = [0; 2];
+        // SAFETY: `fds` is a valid 2-element out-array.
+        assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
+        // SAFETY: F_GETFD only reads a flag; a bad fd just returns -1.
+        let flags = |fd| unsafe { libc::fcntl(fd, libc::F_GETFD) };
+        assert_eq!(flags(fds[0]) & libc::FD_CLOEXEC, 0);
+        super::cloexec_inherited();
+        assert_ne!(flags(fds[0]) & libc::FD_CLOEXEC, 0);
+        assert_ne!(flags(fds[1]) & libc::FD_CLOEXEC, 0);
+        // stdin stays inheritable.
+        assert_eq!(flags(std::io::stdin().as_raw_fd()) & libc::FD_CLOEXEC, 0);
+        // SAFETY: closing the two fds this test opened.
+        unsafe {
+            libc::close(fds[0]);
+            libc::close(fds[1]);
+        }
     }
 }

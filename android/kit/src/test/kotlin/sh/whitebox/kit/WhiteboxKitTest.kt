@@ -71,6 +71,27 @@ class WireTest {
         assertEquals(HubMsg.Error(null, ErrorCode.UNKNOWN, "m"), e.msg)
     }
 
+    /** A camera with no recording limit sends u64::MAX as its budget: past
+     *  Long, it must not make the whole state unreadable. */
+    @Test
+    fun storageBudgetPastLongSaturates() {
+        val c = ControlFrame.decode("""{"v":2,"id":1,"type":"storage_stats","stats":{"local_used_bytes":5,"local_budget_bytes":18446744073709551615,"local_segments":1,"local_idle_bytes":0,"local_motion_bytes":0,"local_object_bytes":0,"local_using_spool":true,"cloud_used_bytes":0,"cloud_quota_bytes":0,"cloud_segments":0,"cloud_pending_uploads":0}}""")
+        val stats = (c.msg as ControlMsg.StorageStatsMsg).stats
+        assertEquals(Long.MAX_VALUE, stats.localBudgetBytes)
+        assertEquals(5L, stats.localUsedBytes)
+        assertTrue(stats.localUsingSpool)
+        assertEquals(null, stats.cloudServer)
+    }
+
+    /** A camera backing up to its own storage server names it; apps read cloud history there. */
+    @Test
+    fun storageStatsNameTheCloudServer() {
+        val c = ControlFrame.decode("""{"v":2,"id":1,"type":"storage_stats","stats":{"cloud_used_bytes":9,"cloud_server":"https://cloud.example"}}""")
+        val stats = (c.msg as ControlMsg.StorageStatsMsg).stats
+        assertEquals("https://cloud.example", stats.cloudServer)
+        assertEquals("https://cloud.example", StorageStats.from(stats.json()).cloudServer)
+    }
+
     @Test
     fun pingTextIsCanonical() {
         assertTrue(same(json(HubFrame(HubMsg.Ping).encoded()), json(Wire.PING_TEXT)))
@@ -108,6 +129,40 @@ class WireTest {
         assertTrue(CameraName.check("x".repeat(CameraName.MAX)).isSuccess)
         assertTrue(CameraName.check("x".repeat(CameraName.MAX + 1)).isFailure)
         assertTrue(CameraName.check("é".repeat(CameraName.MAX)).isSuccess)
+    }
+
+    @Test
+    fun detectedObjects() {
+        val e = ControlFrame.decode(
+            """{"v":2,"type":"recordings","spans":[],"motion":[{"start_ms":1,"end_ms":2,"peak_permille":3,"labels":["person","dragon"]}],"now_ms":4}""",
+        ).msg as ControlMsg.Recordings
+        assertEquals(listOf(DetectClass.PERSON, DetectClass.UNKNOWN), e.motion[0].labels)
+        val box = ControlFrame.decode("""{"v":2,"type":"motion_boxes","boxes":[{"x":0.1,"y":0.2,"w":0.3,"h":0.4,"label":"pet","score":0.9}]}""")
+        assertEquals(DetectClass.PET, (box.msg as ControlMsg.MotionBoxes).boxes[0].label)
+        // No labels: the field stays off the wire, as older cameras expect.
+        assertFalse("labels" in MotionSpan(1, 2, 3).json())
+        assertFalse("classes" in NotifySettings("", PushEnv.PRODUCTION, "k", NotifyMode.ALWAYS).json())
+        assertEquals("Motion detected", DetectClass.alertBody(emptyList(), "motion"))
+        assertEquals("Person detected", DetectClass.alertBody(listOf(DetectClass.PERSON, DetectClass.UNKNOWN), "motion"))
+        assertEquals("Person, Pet & Vehicle detected", DetectClass.alertBody(DetectClass.choices, "motion"))
+    }
+
+    /** Direct alerts (no push service): the same JSON wb-proto's `direct_alerts` checks. */
+    @Test
+    fun directAlerts() {
+        val text = """{"type":"alert","note":{"camera":"K8n2pQ7rT1vW3xY5zA6bCd","name":"Front door","kind":"motion","at_ms":1764547200000,"img":{"id":"AAECAwQFBgcICQoLDA0ODw","key":"AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE"},"labels":["person"]}}"""
+        val msg = SealedMsg.from(Json.parseToJsonElement(text).jsonObject)
+        val img = AlertImageRef("AAECAwQFBgcICQoLDA0ODw", "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE")
+        assertEquals(SealedMsg.Alert(PushNote("K8n2pQ7rT1vW3xY5zA6bCd", "Front door", "motion", 1_764_547_200_000, img, listOf(DetectClass.PERSON))), msg)
+        assertEquals(text, msg.json().toString())
+
+        val s = """{"token":"","env":"production","key":"AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE","mode":"always","images":true,"classes":["person"]"""
+        val direct = NotifySettings.from(Json.parseToJsonElement("$s,\"direct\":true}").jsonObject)
+        assertTrue(direct.direct)
+        assertEquals("$s,\"direct\":true}", direct.json().toString())
+        // Off is left out, so the camera sees what older apps send.
+        assertEquals("$s}", direct.copy(direct = false).json().toString())
+        assertFalse(NotifySettings.from(Json.parseToJsonElement("$s}").jsonObject).direct)
     }
 }
 
@@ -357,6 +412,36 @@ class CryptoTest {
         assertArrayEquals(epochKey, epochs[epoch])
         val opened = CloudCrypto.openManifest(env, cam.sigPub, epochKey)
         assertEquals(expected, opened)
+    }
+
+    /** What the PC's detector publishes (wb-trust `seal_analysis`) opens here. */
+    @Test
+    fun analysisVector() {
+        val v = vectors("analysis.json")
+        val camera = v.s("camera")
+        val key = v.s("epoch_key").fromB64u()!!
+        val env = CloudAnalysisEnvelope.from(v["envelope"]!!.jsonObject)
+        val a = CloudCrypto.openAnalysis(env, camera, key)
+        assertEquals(CloudAnalysis.from(v["analysis"]!!.jsonObject), a)
+        assertEquals(listOf("pet"), a.events.single().labels)
+        assertEquals(listOf("cat"), a.events.single().objects)
+        assertEquals("confirmed", a.events.single().status)
+        assertTrue(a.prunedStarts.isEmpty())
+        assertThrows(TrustError::class.java) { CloudCrypto.openAnalysis(env.copy(by = "someone"), camera, key) }
+        assertThrows(TrustError::class.java) { CloudCrypto.openAnalysis(env, "another", key) }
+
+        // Extended schema: unsure event + pruned_starts round-trip cleanly.
+        val ext = CloudAnalysis.from(
+            json(
+                """{"bucket":490152,"updated_ms":1,"model":"yolo26m 1280","analyzed":[[10,20]],"pruned_starts":[1000,2000],"events":[{"start_ms":10,"end_ms":15,"labels":["pet"],"objects":["cat"],"score":0.34,"avg_score":0.29,"event_id":"490152:10","status":"unsure","bbox":[0.4,0.5,0.1,0.12]}]}""",
+            ).jsonObject,
+        )
+        assertEquals(listOf(1000L, 2000L), ext.prunedStarts)
+        val u = ext.events.single()
+        assertTrue(u.isUnsure)
+        assertEquals("490152:10", u.eventId)
+        assertEquals(0.29, u.avgScore!!, 1e-6)
+        assertEquals(listOf(0.4, 0.5, 0.1, 0.12), u.bbox)
     }
 }
 

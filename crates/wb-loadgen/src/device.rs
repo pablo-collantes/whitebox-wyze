@@ -1,10 +1,12 @@
 //! wb-loadgen as a paired device (docs/security.md): its own P-256 identity,
 //! the camera it pinned when pairing, and the pair / join flows.
 //!
-//! Files in `$WB_LOADGEN_HOME` (default `~/.config/whitebox/loadgen`):
-//! `device.json` (private keys, mode 600) and `camera.json` (server + pinned camera).
+//! Files in `$WB_LOADGEN_HOME` (default `~/.config/whitebox/loadgen`; another
+//! tool picks its own with [`use_home`]): `device.json` (private keys, mode
+//! 600) and `camera.json` (server + pinned camera).
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
@@ -24,7 +26,17 @@ pub struct Device {
     pub pinned: Pinned,
 }
 
-fn home() -> PathBuf {
+static HOME: OnceLock<PathBuf> = OnceLock::new();
+
+/// Keep this device's files in `dir` instead (call before anything else).
+pub fn use_home(dir: PathBuf) {
+    let _ = HOME.set(dir);
+}
+
+pub fn home() -> PathBuf {
+    if let Some(h) = HOME.get() {
+        return h.clone();
+    }
     std::env::var_os("WB_LOADGEN_HOME").map(PathBuf::from).unwrap_or_else(|| {
         PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".config/whitebox/loadgen")
     })
@@ -37,7 +49,7 @@ fn identity() -> Result<Identity, String> {
 impl Device {
     pub fn load() -> Result<Self, String> {
         let path = home().join("camera.json");
-        let pinned: Pinned = serde_json::from_slice(&std::fs::read(&path).map_err(|e| format!("{}: {e} (pair first: wb-loadgen pair '<link>')", path.display()))?)
+        let pinned: Pinned = serde_json::from_slice(&std::fs::read(&path).map_err(|e| format!("{}: {e} (pair first: join '<link>')", path.display()))?)
             .map_err(|e| format!("{}: {e}", path.display()))?;
         Ok(Self { identity: identity()?, pinned })
     }
@@ -99,6 +111,11 @@ fn parse(link: &str) -> Result<HashMap<String, String>, String> {
 /// Ask to join with an owner's invite link and wait until the camera answers
 /// `paired` (after an owner approves). Saves the pinned camera.
 pub fn join(link: &str, name: &str) -> Result<(), String> {
+    join_as(link, name, "wb-loadgen")
+}
+
+/// [`join`], naming the device's model (shown in the camera's device list).
+pub fn join_as(link: &str, name: &str, model: &str) -> Result<(), String> {
     let q = parse(link)?;
     let get = |k: &str| q.get(k).cloned().ok_or(format!("link has no `{k}`"));
     let (server, hub_id, sig_pub, kem_pub, secret) = (get("hub")?, get("cam")?, get("sig")?, get("kem")?, get("s")?);
@@ -109,7 +126,7 @@ pub fn join(link: &str, name: &str) -> Result<(), String> {
     let info = DeviceInfo {
         id: me.id(),
         name: name.into(),
-        model: "wb-loadgen".into(),
+        model: model.into(),
         sig_pub: b64u(me.sig_pub()),
         kem_pub: b64u(me.kem_pub()),
     };
@@ -117,7 +134,7 @@ pub fn join(link: &str, name: &str) -> Result<(), String> {
     let srv = Server::new(&server)?;
     let deadline = Instant::now() + Duration::from_secs(11 * 60);
     'connect: while Instant::now() < deadline {
-        let hub = srv.open(&hub_id, None, "wb-loadgen/0.2")?;
+        let hub = srv.open(&hub_id, None, &format!("{model}/0.2"))?;
         let msg = SealedMsg::Join { secret: secret.clone(), device: info.clone() };
         let sealed = sealed::seal_msg(&me, &cam_id, &kem, msg, now_ms()).map_err(|e| e.to_string())?;
         hub.tx.send(HubFrame::new(sealed).to(hub_id.clone())).map_err(|_| "hub closed")?;

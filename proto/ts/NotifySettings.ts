@@ -26,4 +26,10 @@ images: boolean,
  * Object classes to alert on (e.g. `[Person, Pet]`). Empty (or absent
  * from older apps): alert on any motion.
  */
-classes?: Array<DetectClass>, };
+classes?: Array<DetectClass>, 
+/**
+ * No push service (Android): with no `token`, alerts come as
+ * [`SealedMsg::Alert`] over the hub socket the phone keeps open. Absent
+ * from older apps: off.
+ */
+direct?: boolean, };

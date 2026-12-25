@@ -21,6 +21,7 @@ import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.long
+import kotlinx.serialization.json.longOrNull
 
 object Wire {
     const val VERSION = 2
@@ -46,6 +47,13 @@ private fun JsonObject.str(k: String): String = field(k).jsonPrimitive.let { if 
 private fun JsonObject.optStr(k: String): String? = if (has(k)) str(k) else null
 private fun JsonObject.long(k: String): Long = field(k).jsonPrimitive.long
 private fun JsonObject.optLong(k: String): Long? = if (has(k)) long(k) else null
+
+/** A u64 that may be past Long's range (`u64::MAX` means "no limit"): saturates. */
+private fun JsonObject.u64(k: String): Long {
+    val p = field(k).jsonPrimitive
+    return p.longOrNull ?: p.content.toULongOrNull()?.let { Long.MAX_VALUE } ?: p.long
+}
+private fun JsonObject.optU64(k: String): Long? = if (has(k)) u64(k) else null
 private fun JsonObject.int(k: String): Int = field(k).jsonPrimitive.int
 private fun JsonObject.dbl(k: String): Double = field(k).jsonPrimitive.double
 private fun JsonObject.bool(k: String): Boolean = field(k).jsonPrimitive.booleanOrNull ?: throw WireError("$k: not a bool")
@@ -122,6 +130,10 @@ data class CameraState(
     val otaRepo: String? = null,
     /** A firmware update that is running or failed. */
     val ota: OtaStatus? = null,
+    /** Takes standby connections (`SealedMsg.Offer.standby`, `ControlMsg.Standby`). */
+    val standby: Boolean = false,
+    /** On-camera object detection (person, pet, vehicle) is running. */
+    val detection: Boolean = false,
     /** Configurable smart local retention & E2E cloud storage settings. */
     val storage: StorageConfig? = null,
     /** Live local SD + cloud R2 usage snapshot. */
@@ -144,6 +156,8 @@ data class CameraState(
         put("firmware", firmware)
         put("ota_repo", otaRepo)
         put("ota", ota?.json())
+        if (standby) put("standby", true)
+        if (detection) put("detection", true)
         put("storage", storage?.json())
         put("storage_stats", storageStats?.json())
     }
@@ -166,6 +180,8 @@ data class CameraState(
             firmware = o.optStr("firmware"),
             otaRepo = o.optStr("ota_repo"),
             ota = if (o.has("ota")) OtaStatus.from(o.obj("ota")) else null,
+            standby = if (o.has("standby")) o.bool("standby") else false,
+            detection = if (o.has("detection")) o.bool("detection") else false,
             storage = if (o.has("storage")) StorageConfig.from(o.obj("storage")) else null,
             storageStats = if (o.has("storage_stats")) StorageStats.from(o.obj("storage_stats")) else null,
         )
@@ -235,6 +251,8 @@ data class StorageStats(
     val localIdleBytes: Long = 0,
     val localMotionBytes: Long = 0,
     val localObjectBytes: Long = 0,
+    /** No SD card: recording to a small RAM spool that empties as it uploads. */
+    val localUsingSpool: Boolean = false,
     val cloudUsedBytes: Long = 0,
     val cloudQuotaBytes: Long = 0,
     val cloudSegments: Int = 0,
@@ -243,6 +261,9 @@ data class StorageStats(
     val cloudNewestMs: Long? = null,
     val cloudUploading: Boolean = false,
     val cloudLastError: String? = null,
+    /** The camera's own storage server for cloud backups (`WB_CLOUD_SERVER`);
+     *  null: the relay's. Apps read cloud history from here. */
+    val cloudServer: String? = null,
 ) {
     fun json() = buildJsonObject {
         put("local_used_bytes", localUsedBytes)
@@ -254,6 +275,7 @@ data class StorageStats(
         put("local_idle_bytes", localIdleBytes)
         put("local_motion_bytes", localMotionBytes)
         put("local_object_bytes", localObjectBytes)
+        if (localUsingSpool) put("local_using_spool", true)
         put("cloud_used_bytes", cloudUsedBytes)
         put("cloud_quota_bytes", cloudQuotaBytes)
         put("cloud_segments", cloudSegments)
@@ -262,27 +284,30 @@ data class StorageStats(
         put("cloud_newest_ms", cloudNewestMs)
         if (cloudUploading) put("cloud_uploading", true)
         put("cloud_last_error", cloudLastError)
+        if (cloudServer != null) put("cloud_server", cloudServer)
     }
 
     companion object {
         fun from(o: JsonObject) = StorageStats(
-            localUsedBytes = if (o.has("local_used_bytes")) o.long("local_used_bytes") else 0L,
-            localBudgetBytes = if (o.has("local_budget_bytes")) o.long("local_budget_bytes") else 0L,
-            localFreeBytes = o.optLong("local_free_bytes"),
+            localUsedBytes = o.optU64("local_used_bytes") ?: 0L,
+            localBudgetBytes = o.optU64("local_budget_bytes") ?: 0L,
+            localFreeBytes = o.optU64("local_free_bytes"),
             localSegments = if (o.has("local_segments")) o.int("local_segments") else 0,
             localOldestMs = o.optLong("local_oldest_ms"),
             localNewestMs = o.optLong("local_newest_ms"),
-            localIdleBytes = if (o.has("local_idle_bytes")) o.long("local_idle_bytes") else 0L,
-            localMotionBytes = if (o.has("local_motion_bytes")) o.long("local_motion_bytes") else 0L,
-            localObjectBytes = if (o.has("local_object_bytes")) o.long("local_object_bytes") else 0L,
-            cloudUsedBytes = if (o.has("cloud_used_bytes")) o.long("cloud_used_bytes") else 0L,
-            cloudQuotaBytes = if (o.has("cloud_quota_bytes")) o.long("cloud_quota_bytes") else 0L,
+            localIdleBytes = o.optU64("local_idle_bytes") ?: 0L,
+            localMotionBytes = o.optU64("local_motion_bytes") ?: 0L,
+            localObjectBytes = o.optU64("local_object_bytes") ?: 0L,
+            localUsingSpool = if (o.has("local_using_spool")) o.bool("local_using_spool") else false,
+            cloudUsedBytes = o.optU64("cloud_used_bytes") ?: 0L,
+            cloudQuotaBytes = o.optU64("cloud_quota_bytes") ?: 0L,
             cloudSegments = if (o.has("cloud_segments")) o.int("cloud_segments") else 0,
             cloudPendingUploads = if (o.has("cloud_pending_uploads")) o.int("cloud_pending_uploads") else 0,
             cloudOldestMs = o.optLong("cloud_oldest_ms"),
             cloudNewestMs = o.optLong("cloud_newest_ms"),
             cloudUploading = if (o.has("cloud_uploading")) o.bool("cloud_uploading") else false,
             cloudLastError = o.optStr("cloud_last_error"),
+            cloudServer = o.optStr("cloud_server"),
         )
     }
 }
@@ -373,21 +398,58 @@ data class RecordingSpan(val startMs: Long, val endMs: Long) {
     }
 }
 
-data class MotionSpan(val startMs: Long, val endMs: Long, val peakPermille: Long) {
-    fun json() = buildJsonObject { put("start_ms", startMs); put("end_ms", endMs); put("peak_permille", peakPermille) }
+/** What the camera's object detection saw. */
+enum class DetectClass(val wire: String, val title: String) {
+    PERSON("person", "Person"), PET("pet", "Pet"), VEHICLE("vehicle", "Vehicle"), UNKNOWN("unknown", "Object");
 
     companion object {
-        fun from(o: JsonObject) = MotionSpan(o.long("start_ms"), o.long("end_ms"), o.long("peak_permille"))
+        /** The ones a phone can pick to be alerted about. */
+        val choices = listOf(PERSON, PET, VEHICLE)
+
+        fun of(s: String) = entries.firstOrNull { it.wire == s } ?: UNKNOWN
+
+        /** An alert's text: "Person detected", "Person & Pet detected", or
+         *  "Motion detected" when nothing was recognised. */
+        fun alertBody(labels: List<DetectClass>, kind: String): String {
+            val names = labels.filter { it != UNKNOWN }.map { it.title }
+            if (names.isEmpty()) return if (kind == "motion") "Motion detected" else "Something happened"
+            val joined = if (names.size == 1) names[0] else names.dropLast(1).joinToString(", ") + " & " + names.last()
+            return "$joined detected"
+        }
     }
 }
 
-/** A box around something moving, in fractions of the whole picture
- *  (0..1 from the left and top edges). */
-data class MotionBox(val x: Double, val y: Double, val w: Double, val h: Double) {
-    fun json() = buildJsonObject { put("x", x); put("y", y); put("w", w); put("h", h) }
+private fun JsonObject.labels(k: String = "labels"): List<DetectClass> =
+    if (has(k)) arr(k).map { DetectClass.of(it.jsonPrimitive.content) } else emptyList()
+
+private fun JsonObjectBuilder.putLabels(labels: List<DetectClass>, k: String = "labels") {
+    if (labels.isNotEmpty()) putList(k, labels) { JsonPrimitive(it.wire) }
+}
+
+data class MotionSpan(val startMs: Long, val endMs: Long, val peakPermille: Long, val labels: List<DetectClass> = emptyList()) {
+    fun json() = buildJsonObject { put("start_ms", startMs); put("end_ms", endMs); put("peak_permille", peakPermille); putLabels(labels) }
 
     companion object {
-        fun from(o: JsonObject) = MotionBox(o.dbl("x"), o.dbl("y"), o.dbl("w"), o.dbl("h"))
+        fun from(o: JsonObject) = MotionSpan(o.long("start_ms"), o.long("end_ms"), o.long("peak_permille"), o.labels())
+    }
+}
+
+/** A box around something moving (or a detected object), in fractions of
+ *  the whole picture (0..1 from the left and top edges). */
+data class MotionBox(
+    val x: Double,
+    val y: Double,
+    val w: Double,
+    val h: Double,
+    val label: DetectClass? = null,
+    val score: Double? = null,
+) {
+    fun json() = buildJsonObject { put("x", x); put("y", y); put("w", w); put("h", h); put("label", label?.wire); put("score", score) }
+
+    companion object {
+        fun from(o: JsonObject) = MotionBox(
+            o.dbl("x"), o.dbl("y"), o.dbl("w"), o.dbl("h"), o.optStr("label")?.let(DetectClass::of), if (o.has("score")) o.dbl("score") else null,
+        )
     }
 }
 
@@ -459,13 +521,15 @@ data class DeviceSummary(
 
 sealed interface CameraEvent {
     data class MotionStarted(val atMs: Long) : CameraEvent
-    data class MotionEnded(val startMs: Long, val endMs: Long, val peakPermille: Long) : CameraEvent
+    data class MotionEnded(val startMs: Long, val endMs: Long, val peakPermille: Long, val labels: List<DetectClass> = emptyList()) : CameraEvent
     data object Unknown : CameraEvent
 
     fun json() = buildJsonObject {
         when (val e = this@CameraEvent) {
             is MotionStarted -> { put("kind", "motion_started"); put("at_ms", e.atMs) }
-            is MotionEnded -> { put("kind", "motion_ended"); put("start_ms", e.startMs); put("end_ms", e.endMs); put("peak_permille", e.peakPermille) }
+            is MotionEnded -> {
+                put("kind", "motion_ended"); put("start_ms", e.startMs); put("end_ms", e.endMs); put("peak_permille", e.peakPermille); putLabels(e.labels)
+            }
             Unknown -> put("kind", "unknown")
         }
     }
@@ -473,7 +537,7 @@ sealed interface CameraEvent {
     companion object {
         fun from(o: JsonObject): CameraEvent = when (o.str("kind")) {
             "motion_started" -> MotionStarted(o.long("at_ms"))
-            "motion_ended" -> MotionEnded(o.long("start_ms"), o.long("end_ms"), o.long("peak_permille"))
+            "motion_ended" -> MotionEnded(o.long("start_ms"), o.long("end_ms"), o.long("peak_permille"), o.labels())
             else -> Unknown
         }
     }
@@ -509,25 +573,51 @@ data class NotifySettings(
     val mode: NotifyMode,
     /** Include a picture in alerts. */
     val images: Boolean = true,
+    /** Only alert when one of these is seen; empty: any motion. */
+    val classes: List<DetectClass> = emptyList(),
+    /** No push service: alerts come as [SealedMsg.Alert] over the hub socket. */
+    val direct: Boolean = false,
 ) {
-    fun json() = buildJsonObject { put("token", token); put("env", env.wire); put("key", key); put("mode", mode.wire); put("images", images) }
+    fun json() = buildJsonObject {
+        put("token", token); put("env", env.wire); put("key", key); put("mode", mode.wire); put("images", images); putLabels(classes, "classes")
+        if (direct) put("direct", true)
+    }
 
     companion object {
         fun from(o: JsonObject) = NotifySettings(
             o.str("token"), PushEnv.of(o.str("env")), o.str("key"), NotifyMode.of(o.str("mode")), if (o.has("images")) o.bool("images") else true,
+            o.labels("classes"), o.has("direct") && o.bool("direct"),
         )
     }
 }
 
 /** Where an alert's picture is and the key that opens it (only inside a sealed note). */
-data class AlertImageRef(val id: String, val key: String)
+data class AlertImageRef(val id: String, val key: String) {
+    fun json() = buildJsonObject { put("id", id); put("key", key) }
+}
 
-/** What an alert says, sealed by the camera with this phone's push key. */
-data class PushNote(val camera: String, val name: String, val kind: String, val atMs: Long, val img: AlertImageRef? = null) {
+/** What an alert says: sealed by the camera with this phone's push key for
+ *  APNs, or inside a sealed box ([SealedMsg.Alert]) for a phone without push. */
+data class PushNote(
+    val camera: String,
+    val name: String,
+    val kind: String,
+    val atMs: Long,
+    val img: AlertImageRef? = null,
+    /** What was seen (empty: just motion). */
+    val labels: List<DetectClass> = emptyList(),
+) {
+    fun json() = buildJsonObject {
+        put("camera", camera); put("name", name); put("kind", kind); put("at_ms", atMs)
+        img?.let { put("img", it.json()) }
+        putLabels(labels)
+    }
+
     companion object {
         fun from(o: JsonObject) = PushNote(
             o.str("camera"), o.str("name"), o.str("kind"), o.long("at_ms"),
             if (o.has("img")) o.obj("img").let { AlertImageRef(it.str("id"), it.str("key")) } else null,
+            o.labels(),
         )
     }
 }
@@ -638,7 +728,9 @@ data class SealedBody(val from: String, val to: String, val ts: Long, val n: Str
 }
 
 sealed interface SealedMsg {
-    data class Offer(val session: String, val sdp: String) : SealedMsg
+    /** `standby`: connect without starting video and audio; `ControlMsg.Live`
+     *  starts them and `ControlMsg.Standby` pauses them again. */
+    data class Offer(val session: String, val sdp: String, val standby: Boolean = false) : SealedMsg
     data class Hangup(val session: String) : SealedMsg
 
     /** Setup: claim the camera that read our code. */
@@ -651,6 +743,9 @@ sealed interface SealedMsg {
     data class JoinDenied(val requestId: String) : SealedMsg
     data class JoinRequest(val request: PendingJoin) : SealedMsg
     data class Event(val event: CameraEvent) : SealedMsg
+
+    /** A motion alert, for a phone with no push service (`direct`). */
+    data class Alert(val note: PushNote) : SealedMsg
     data object Revoked : SealedMsg
 
     /** Device → camera: where and when to send this phone push alerts. */
@@ -659,7 +754,7 @@ sealed interface SealedMsg {
 
     fun json() = buildJsonObject {
         when (val m = this@SealedMsg) {
-            is Offer -> { put("type", "offer"); put("session", m.session); put("sdp", m.sdp) }
+            is Offer -> { put("type", "offer"); put("session", m.session); put("sdp", m.sdp); if (m.standby) put("standby", true) }
             is Hangup -> { put("type", "hangup"); put("session", m.session) }
             is Claim -> { put("type", "claim"); put("secret", m.secret); put("device", m.device.json()) }
             is Join -> { put("type", "join"); put("secret", m.secret); put("device", m.device.json()) }
@@ -670,6 +765,7 @@ sealed interface SealedMsg {
             is JoinDenied -> { put("type", "join_denied"); put("request_id", m.requestId) }
             is JoinRequest -> { put("type", "join_request"); put("request", m.request.json()) }
             is Event -> { put("type", "event"); put("event", m.event.json()) }
+            is Alert -> { put("type", "alert"); put("note", m.note.json()) }
             Revoked -> put("type", "revoked")
             is Notify -> { put("type", "notify"); put("settings", m.settings.json()) }
             Unknown -> put("type", "unknown")
@@ -678,7 +774,7 @@ sealed interface SealedMsg {
 
     companion object {
         fun from(o: JsonObject): SealedMsg = when (o.str("type")) {
-            "offer" -> Offer(o.str("session"), o.str("sdp"))
+            "offer" -> Offer(o.str("session"), o.str("sdp"), if (o.has("standby")) o.bool("standby") else false)
             "hangup" -> Hangup(o.str("session"))
             "claim" -> Claim(o.str("secret"), DeviceInfo.from(o.obj("device")))
             "join" -> Join(o.str("secret"), DeviceInfo.from(o.obj("device")))
@@ -689,6 +785,7 @@ sealed interface SealedMsg {
             "join_denied" -> JoinDenied(o.str("request_id"))
             "join_request" -> JoinRequest(PendingJoin.from(o.obj("request")))
             "event" -> Event(CameraEvent.from(o.obj("event")))
+            "alert" -> Alert(PushNote.from(o.obj("note")))
             "revoked" -> Revoked
             "notify" -> Notify(NotifySettings.from(o.obj("settings")))
             else -> Unknown
@@ -724,7 +821,11 @@ sealed interface ControlMsg {
     data object Pause : ControlMsg
     data object Resume : ControlMsg
     data class SetSpeed(val speed: Double) : ControlMsg
+    /** Stop playback (or leave standby) and start live video and audio. */
     data object Live : ControlMsg
+
+    /** Pause video and audio but keep the connection (while the camera list shows). */
+    data object Standby : ControlMsg
     data object ListDevices : ControlMsg
     data object CreateInvite : ControlMsg
     data class ApproveJoin(val requestId: String, val owner: Boolean) : ControlMsg
@@ -794,6 +895,7 @@ sealed interface ControlMsg {
             Resume -> put("type", "resume")
             is SetSpeed -> { put("type", "set_speed"); put("speed", m.speed) }
             Live -> put("type", "live")
+            Standby -> put("type", "standby")
             ListDevices -> put("type", "list_devices")
             CreateInvite -> put("type", "create_invite")
             is ApproveJoin -> { put("type", "approve_join"); put("request_id", m.requestId); put("owner", m.owner) }
@@ -848,6 +950,7 @@ sealed interface ControlMsg {
             "resume" -> Resume
             "set_speed" -> SetSpeed(o.dbl("speed"))
             "live" -> Live
+            "standby" -> Standby
             "list_devices" -> ListDevices
             "create_invite" -> CreateInvite
             "approve_join" -> ApproveJoin(o.str("request_id"), if (o.has("owner")) o.bool("owner") else false)

@@ -22,9 +22,11 @@ app/src/main/java/sh/whitebox/app/
   store/              Keystore keys, sealed files for pairings and push keys
   webrtc/Peer.kt      the 4 m-lines + "control" and "thumbs" channels, frame grabber
   alerts/             motion alerts over the app's own connection (below)
-  ui/                 Compose: onboarding, setup code, scanning, pairing, home,
-                      camera (live, recordings timeline, devices, invites),
-                      settings, photos, developer mode
+  ui/                 Compose: onboarding, setup code, scanning, pairing, home
+                      (list with the latest picture, or a live grid), camera (live,
+                      recordings timeline, devices, invites), camera settings
+                      (rename, alerts, software update, remove), settings, photos,
+                      developer mode
 ```
 
 ## Build and run
@@ -68,17 +70,17 @@ keystore belongs in the repository.
 | App-switcher cover | No picture in Recents (`setRecentsScreenshotEnabled(false)`, Android 13+) |
 | AVFoundation QR scanning, CoreImage QR codes | CameraX frames decoded by ZXing; ZXing draws the codes |
 | APNs push + notification extension | The app's own connection (below) |
+| `CloudPlayer` (VideoToolbox, `AVSampleBufferDisplayLayer`) | `cloud/CloudPlayer.kt`: MediaCodec H.264/H.265 onto a TextureView, MediaCodec Opus into an AudioTrack, one clock |
 
 ## Motion alerts without a push service
 
 The iPhone gets alerts through Apple push. Android has no APNs, and this app
 uses no Firebase or other push service. Instead, while **Motion Alerts** is on
 in Settings, a foreground service (`specialUse`) keeps each camera's hub
-socket open. The camera already sends
-every paired device a sealed `event` when motion starts (crates/whiteboxd
-`signaling.rs`), so the phone opens it and posts the notification itself:
-nothing new on the camera or the relay, and the relay still sees only sealed
-boxes. A boot receiver re-arms it, and a WorkManager check every 30 minutes is
+socket open. The camera sends every paired device a sealed `event` when
+motion starts (crates/whiteboxd `signaling.rs`), so the phone opens it and
+posts the notification itself, and the relay still sees only sealed boxes.
+A boot receiver re-arms it, and a WorkManager check every 30 minutes is
 the safety net. Some phones pause background connections; allow it under
 Settings → Motion Alerts → "Allow in the background", or
 `adb shell cmd deviceidle whitelist +sh.whitebox.app`.
@@ -88,29 +90,56 @@ and minimised, can be swiped away (Android 13+), and its **Hide** button (also
 in Settings → Motion Alerts) opens its channel's settings to turn it off for
 good. The service keeps running either way.
 
-The app still sends each camera its `notify` settings (with an empty APNs
-token, so the camera sends it no pushes) so it holds this phone's push key.
+**Alert pictures.** The app sends each camera its `notify` settings with no
+APNs token but `direct: true` (docs/security.md, "Push alerts"). The camera
+then also sends this phone the note an iPhone's push would carry, as a sealed
+`alert`, once it has taken the picture (within 3 s). Its key opens the
+picture the relay keeps (`AlertImage.fetch` and `open` in `kit`); the
+notification the `event` already posted is filled in with it and with what
+the camera saw, without a second sound. Settings → Motion Alerts → "Include a
+Picture" turns them off. A camera whose whiteboxd predates `direct` sends no
+`alert`: alerts still come, without pictures.
 
-Not ported yet:
+**Object filters** (Camera Settings → "Alert on Person / Pet / Vehicle", on a
+camera that detects objects) go to the camera with the rest of the settings,
+and it applies them as it does for an iPhone: its `alert` comes as soon as it
+recognises one. A camera that has never sent this phone an `alert` gets the
+filter applied on the phone instead, to the classes the `motion_ended` event
+lists, so that alert comes when the motion ends.
 
-* **Alert pictures.** Their key travels inside the APNs note. The phone could
-  ask for a thumbnail instead, but only with the stream open.
-* **"Quiet at home"** (`away` / `everyone_away`): needs a geofence and
-  presence reports (`PushBox.sealPresence` and its test are already in `kit`).
-  Android offers Always or Off per camera; a phone that never reports counts
-  as away, so it never silences iPhones' alerts.
+Not ported: **"quiet at home"** (`away` / `everyone_away`), which needs a
+geofence and presence reports (`PushBox.sealPresence` and its test are
+already in `kit`). Android offers Always or Off per camera; a phone that
+never reports counts as away, so it never silences iPhones' alerts.
 
-## Not ported yet from the iPhone app
+## Streams
 
-`kit` speaks these messages (the golden fixtures pass), but the app has no
-screens for them yet:
+* **Standby.** A camera whose state says `standby` gets an offer with
+  `standby: true` as soon as its hub connects: ICE, DTLS and the data channels
+  come up with no media, so opening the camera only sends `live`. Leaving it
+  sends `standby` and keeps the connection; an older camera's stream is
+  closed instead.
+* **The grid** (Home → grid button) streams every camera at once, each tile
+  muted; opening one takes over its stream.
+* **Network changes.** The app watches the default network and, on a switch
+  or recovery, reconnects every hub at once instead of waiting out the
+  backoff; a stream that isn't live is restarted.
 
-* **Renaming a camera** (`set_name`, `name`, `CameraState.name`): a camera
-  renamed from an iPhone keeps its old name on Android.
-* **Software updates** (`check_update`, `start_update`, `update_info`,
-  `ota_progress`).
-* **The per-camera settings page**: on Android those options are still in
-  the camera screen's menu.
+## Recordings and cloud storage
+
+* **Cloud playback.** With Cloud Backup on (Camera Settings → Storage &
+  Cloud), the timeline merges the camera's recordings with the sealed
+  segments in cloud storage. A moment that is in the cloud plays from there,
+  decrypted on the phone (`kit/Cloud.kt` reads `.wbrec`/`.wbthm`): no stream
+  from the camera, and it works with the camera offline. Anything newer plays
+  from the camera; if the camera hasn't got it (RAM spool, evicted), the cloud
+  again after a refresh.
+* **Alert taps** open the camera on Recordings and play from 3 s before the
+  alert: from the camera (the segment it is still writing) once connected, or
+  the cloud if it has that moment first.
+* **Feedback** (Home → bug icon, Settings, Camera Settings) posts a report to
+  the relay's `/api/feedback`, signed for one of the phone's cameras, with the
+  in-memory debug log (`model/DebugLog.kt`) unless that is turned off.
 
 ## Other differences
 

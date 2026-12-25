@@ -15,6 +15,7 @@ members = [
     "crates/wb-os",
     "crates/whiteboxd",
     "crates/wb-loadgen",
+    "crates/wb-analyze",
     "xtask",
 ]
 

@@ -371,3 +371,46 @@ fn cloud_vector() {
     let opened = cloud::open_manifest(&v.envelope, cam.sig_pub(), &epoch_key).unwrap();
     assert_eq!(opened, v.manifest);
 }
+
+/// What a paired analyser found, sealed with an epoch key (`analysis.json`);
+/// the Android app opens the same bytes.
+#[derive(Serialize, Deserialize)]
+struct AnalysisVector {
+    camera: String,
+    epoch_key: String,
+    analysis: wb_trust::cloud::CloudAnalysis,
+    envelope: wb_trust::cloud::CloudAnalysisEnvelope,
+}
+
+#[test]
+fn analysis_vector() {
+    use wb_trust::cloud;
+    let path = dir().join("analysis.json");
+    if std::env::var("WB_WRITE_VECTORS").is_ok() || !path.exists() {
+        let epoch_key = [0x5au8; 32];
+        let analysis = cloud::CloudAnalysis {
+            bucket: 490_152,
+            updated_ms: 1_764_547_300_000,
+            model: "yolo26m 1280".into(),
+            analyzed: vec![[1_764_547_200_000, 1_764_547_260_000]],
+            events: vec![cloud::CloudAnalysisEvent {
+                start_ms: 1_764_547_210_000,
+                end_ms: 1_764_547_224_000,
+                labels: vec!["pet".into()],
+                objects: vec!["cat".into()],
+                score: 0.5,
+                event_id: None,
+                status: "confirmed".into(),
+                avg_score: None,
+                bbox: None,
+            }],
+            pruned_starts: Vec::new(),
+        };
+        let envelope = cloud::seal_analysis_with("13RiWMbDTwUkdmRls7uVpA", "pcPcPcPcPcPcPcPcPcPcPg", 1, &epoch_key, &analysis, [0x21u8; 12]).unwrap();
+        let v = AnalysisVector { camera: "13RiWMbDTwUkdmRls7uVpA".into(), epoch_key: b64u(&epoch_key), analysis, envelope };
+        std::fs::write(&path, serde_json::to_string_pretty(&v).unwrap() + "\n").unwrap();
+    }
+    let v: AnalysisVector = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    let key: [u8; 32] = from_b64u(&v.epoch_key).unwrap().try_into().unwrap();
+    assert_eq!(cloud::open_analysis(&v.envelope, &v.camera, &key).unwrap(), v.analysis);
+}

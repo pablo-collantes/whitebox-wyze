@@ -24,9 +24,9 @@
 //! Options: --server URL (https://dash.whitebox.sh)  --camera ID (pan)  --ssh USER@HOST (root@192.168.0.162)
 //!          --cap N (the camera's WB_MAX_VIEWERS, default 2)
 mod camera;
-mod device;
-mod hub;
 mod viewer;
+
+use wb_loadgen::{device, hub};
 
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;

@@ -25,6 +25,8 @@ const KEYRING_SIG_CONTEXT: &[u8] = b"whitebox.v2 cloud-keyring\0";
 const MANIFEST_KEY_INFO: &[u8] = b"whitebox.v2 cloud-manifest";
 const MANIFEST_AAD_PREFIX: &[u8] = b"whitebox.v2 cloud-manifest\0";
 const MANIFEST_SIG_CONTEXT: &[u8] = b"whitebox.v2 cloud-manifest-sig\0";
+const ANALYSIS_KEY_INFO: &[u8] = b"whitebox.v2 cloud-analysis";
+const ANALYSIS_AAD_PREFIX: &[u8] = b"whitebox.v2 cloud-analysis\0";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CloudKeyringEntry {
@@ -296,6 +298,147 @@ pub fn open_manifest(
     Ok(manifest)
 }
 
+/// What a paired analyser (a computer running a larger detector over the
+/// cloud backups) found in one hour bucket. Sealed with that bucket's epoch
+/// key, like the manifest, so the storage server can neither read nor alter
+/// it; any paired device could write one (they are all trusted with the video).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CloudAnalysis {
+    pub bucket: u64,
+    pub updated_ms: u64,
+    /// The detector, e.g. `yolo26m 1280`.
+    pub model: String,
+    /// Time ranges looked at `[start_ms, end_ms]`: inside them, `events` is
+    /// everything found, and camera motion without one was noise.
+    pub analyzed: Vec<[u64; 2]>,
+    pub events: Vec<CloudAnalysisEvent>,
+    /// Segment `start_ms` timestamps in this bucket that were pruned from cloud
+    /// storage after analysis (empty footage or user-discarded), so apps hide
+    /// them from the timeline even though the camera-signed manifest still lists them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pruned_starts: Vec<u64>,
+}
+
+fn default_event_status() -> String {
+    "confirmed".into()
+}
+
+fn is_confirmed_status(s: &str) -> bool {
+    s.is_empty() || s == "confirmed"
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CloudAnalysisEvent {
+    pub start_ms: u64,
+    pub end_ms: u64,
+    /// `DetectClass` wire names: `person`, `pet`, `vehicle`.
+    pub labels: Vec<String>,
+    /// The detector's own names for them (`cat`, `dog`, `car`, ...).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub objects: Vec<String>,
+    /// Best confidence, 0..1.
+    pub score: f32,
+    /// Deterministic id (`<bucket>:<start_ms>`) for user Keep/Discard feedback.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub event_id: Option<String>,
+    /// `"confirmed"` (default), `"unsure"`, `"kept"`, or `"discarded"`.
+    #[serde(default = "default_event_status", skip_serializing_if = "is_confirmed_status")]
+    pub status: String,
+    /// Mean confidence across track hits, 0..1.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub avg_score: Option<f32>,
+    /// Representative normalized bounding box `[cx, cy, w, h]` in 0..1.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bbox: Option<[f32; 4]>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CloudAnalysisEnvelope {
+    pub v: u32,
+    pub camera: String,
+    pub bucket: u64,
+    pub epoch: u32,
+    pub updated_ms: u64,
+    /// The analysing device's id.
+    pub by: String,
+    /// `nonce (12) || AES-256-GCM(HKDF(epoch_key, "whitebox.v2 cloud-analysis"))`, base64url.
+    pub blob: String,
+}
+
+fn analysis_cipher(epoch_key: &[u8; 32]) -> Aes256Gcm {
+    let mut k = [0u8; 32];
+    Hkdf::<Sha256>::new(None, epoch_key).expand(ANALYSIS_KEY_INFO, &mut k).expect("32 bytes");
+    Aes256Gcm::new(&k.into())
+}
+
+fn analysis_aad(camera: &str, bucket: u64, epoch: u32, by: &str) -> Vec<u8> {
+    let mut a = Vec::with_capacity(ANALYSIS_AAD_PREFIX.len() + camera.len() + by.len() + 32);
+    a.extend_from_slice(ANALYSIS_AAD_PREFIX);
+    a.extend_from_slice(camera.as_bytes());
+    a.push(0);
+    a.extend_from_slice(bucket.to_string().as_bytes());
+    a.push(0);
+    a.extend_from_slice(epoch.to_string().as_bytes());
+    a.push(0);
+    a.extend_from_slice(by.as_bytes());
+    a
+}
+
+/// Seal `analysis` for `camera` (its key id) as device `by`.
+pub fn seal_analysis(camera: &str, by: &str, epoch: u32, epoch_key: &[u8; 32], analysis: &CloudAnalysis) -> Result<CloudAnalysisEnvelope> {
+    seal_analysis_with(camera, by, epoch, epoch_key, analysis, crate::random::<12>())
+}
+
+/// Deterministic sealing with an explicit nonce (for cross-language test vectors).
+pub fn seal_analysis_with(
+    camera: &str,
+    by: &str,
+    epoch: u32,
+    epoch_key: &[u8; 32],
+    analysis: &CloudAnalysis,
+    nonce: [u8; 12],
+) -> Result<CloudAnalysisEnvelope> {
+    let pt = serde_json::to_vec(analysis).expect("analysis serializes");
+    let aad = analysis_aad(camera, analysis.bucket, epoch, by);
+    let ct = analysis_cipher(epoch_key)
+        .encrypt(&Nonce::from(nonce), Payload { msg: &pt, aad: &aad })
+        .map_err(|_| Error::Open)?;
+    let mut raw = Vec::with_capacity(12 + ct.len());
+    raw.extend_from_slice(&nonce);
+    raw.extend_from_slice(&ct);
+    Ok(CloudAnalysisEnvelope {
+        v: 1,
+        camera: camera.to_string(),
+        bucket: analysis.bucket,
+        epoch,
+        updated_ms: analysis.updated_ms,
+        by: by.to_string(),
+        blob: b64u(&raw),
+    })
+}
+
+pub fn open_analysis(env: &CloudAnalysisEnvelope, camera: &str, epoch_key: &[u8; 32]) -> Result<CloudAnalysis> {
+    if env.v != 1 {
+        return Err(Error::Rejected(format!("unsupported cloud analysis version {}", env.v)));
+    }
+    if env.camera != camera {
+        return Err(Error::Rejected("analysis is for another camera".into()));
+    }
+    let raw = from_b64u(&env.blob)?;
+    if raw.len() <= 12 + 16 {
+        return Err(Error::Open);
+    }
+    let nonce: [u8; 12] = raw[..12].try_into().map_err(|_| Error::Open)?;
+    let pt = analysis_cipher(epoch_key)
+        .decrypt(&Nonce::from(nonce), Payload { msg: &raw[12..], aad: &analysis_aad(&env.camera, env.bucket, env.epoch, &env.by) })
+        .map_err(|_| Error::Open)?;
+    let a: CloudAnalysis = serde_json::from_slice(&pt).map_err(|_| Error::Encoding("cloud analysis"))?;
+    if a.bucket != env.bucket {
+        return Err(Error::Rejected("analysis bucket mismatch".into()));
+    }
+    Ok(a)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -374,5 +517,38 @@ mod tests {
         let mut swapped = env.clone();
         swapped.bucket += 1;
         assert_eq!(open_manifest(&swapped, cam.sig_pub(), &key), Err(Error::BadSignature));
+    }
+
+    #[test]
+    fn analysis_round_trip_and_binding() {
+        let key = [7u8; 32];
+        let a = CloudAnalysis {
+            bucket: 499_051,
+            updated_ms: 1_796_586_400_000,
+            model: "yolo26m 1280".into(),
+            analyzed: vec![[1_796_583_600_000, 1_796_587_200_000]],
+            events: vec![CloudAnalysisEvent {
+                start_ms: 1_796_584_000_000,
+                end_ms: 1_796_584_030_000,
+                labels: vec!["pet".into()],
+                objects: vec!["cat".into()],
+                score: 0.61,
+                event_id: None,
+                status: "confirmed".into(),
+                avg_score: None,
+                bbox: None,
+            }],
+            pruned_starts: Vec::new(),
+        };
+        let env = seal_analysis("cam", "pc", 2, &key, &a).unwrap();
+        assert_eq!(open_analysis(&env, "cam", &key).unwrap(), a);
+        assert!(open_analysis(&env, "other", &key).is_err());
+        assert!(open_analysis(&env, "cam", &[8u8; 32]).is_err());
+        let mut moved = env.clone();
+        moved.bucket += 1;
+        assert!(open_analysis(&moved, "cam", &key).is_err());
+        let mut forged = env.clone();
+        forged.by = "someone-else".into();
+        assert!(open_analysis(&forged, "cam", &key).is_err());
     }
 }

@@ -20,6 +20,7 @@ import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
@@ -205,17 +206,22 @@ data class PairedCamera(
     val camera: CameraInfo,
     val role: DeviceRole,
     val pairedAtMs: Long = System.currentTimeMillis(),
+    /** Where the camera keeps its cloud backups when it isn't the relay (its
+     *  own storage server), as it last said; kept for when it is offline. */
+    val cloudServer: String? = null,
 ) {
     val id: String get() = camera.id
 
     fun json() = buildJsonObject {
         put("server", JsonPrimitive(server)); put("camera", camera.json()); put("role", JsonPrimitive(role.wire)); put("paired_at", JsonPrimitive(pairedAtMs))
+        if (cloudServer != null) put("cloud_server", JsonPrimitive(cloudServer))
     }
 
     companion object {
         fun from(o: JsonObject) = PairedCamera(
             o["server"]!!.jsonPrimitive.content, CameraInfo.from(o["camera"]!!.jsonObject),
             DeviceRole.of(o["role"]!!.jsonPrimitive.content), o["paired_at"]?.jsonPrimitive?.long ?: 0,
+            o["cloud_server"]?.jsonPrimitive?.contentOrNull,
         )
     }
 }

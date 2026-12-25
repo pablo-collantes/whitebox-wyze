@@ -1,17 +1,21 @@
 // One paired camera: a hub connection kept while the app is open (presence,
-// motion, join requests) or while motion alerts are on, and, while its screen
-// is showing, the WebRTC stream with its control channel. Everything to and
+// motion, join requests) or while motion alerts are on, and, while the app is
+// on screen, the WebRTC stream with its control channel: in standby (connected,
+// no video) on the camera list, so opening a camera is instant, and live while
+// its screen or the grid shows it. Everything to and
 // from the camera is sealed or travels over DTLS: the hub only relays
 // (docs/security.md). A port of the iOS app's CameraSession.swift.
 package sh.whitebox.app.model
 
 import android.Manifest
 import android.content.Context
+import android.content.pm.ApplicationInfo
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.util.Log
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableDoubleStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
@@ -31,6 +35,7 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import org.webrtc.PeerConnection.PeerConnectionState
+import sh.whitebox.app.cloud.CloudPlayer
 import sh.whitebox.app.store.PairedCamera
 import sh.whitebox.app.webrtc.CameraError
 import sh.whitebox.app.webrtc.FrameGrabber
@@ -40,12 +45,17 @@ import sh.whitebox.app.webrtc.Rtc
 import sh.whitebox.app.webrtc.StreamStats
 import sh.whitebox.kit.CameraChannel
 import sh.whitebox.kit.CameraEvent
+import sh.whitebox.kit.CameraName
 import sh.whitebox.kit.CameraState
+import sh.whitebox.kit.ClipFeedbackItem
+import sh.whitebox.kit.CloudAnalysis
 import sh.whitebox.kit.CloudClient
+import sh.whitebox.kit.CloudMotionMeta
 import sh.whitebox.kit.CloudSegmentMeta
 import sh.whitebox.kit.CloudUsageResponse
 import sh.whitebox.kit.ControlFrame
 import sh.whitebox.kit.ControlMsg
+import sh.whitebox.kit.DetectClass
 import sh.whitebox.kit.DeviceKeys
 import sh.whitebox.kit.DeviceRole
 import sh.whitebox.kit.DeviceSummary
@@ -58,6 +68,8 @@ import sh.whitebox.kit.MotionBox
 import sh.whitebox.kit.MotionSpan
 import sh.whitebox.kit.NightMode
 import sh.whitebox.kit.NotifySettings
+import sh.whitebox.kit.OtaRelease
+import sh.whitebox.kit.OtaStatus
 import sh.whitebox.kit.PendingJoin
 import sh.whitebox.kit.RecordingSpan
 import sh.whitebox.kit.ReplayCache
@@ -69,18 +81,39 @@ import sh.whitebox.kit.Wire
 import sh.whitebox.kit.b64u
 import sh.whitebox.kit.fromB64u
 import sh.whitebox.kit.randomBytes
+import java.io.File
+import java.io.IOException
 import java.util.UUID
 
 private const val TAG = "whitebox"
 
 class CameraSession(
-    val paired: PairedCamera,
+    paired: PairedCamera,
     private val keys: DeviceKeys,
     private val context: Context,
 ) {
     enum class Status { IDLE, CONNECTING, LIVE, OFFLINE, RECONNECTING, FAILED }
 
     enum class Mode { LIVE, PLAYBACK }
+
+    /** A view showing this camera's live video. The stream runs while any
+     *  does; only the camera screen plays sound, talks and plays recordings. */
+    enum class StreamOwner { SCREEN, GRID }
+
+    /** An analyzer clip awaiting Keep/Discard review (Unsure). */
+    data class ReviewClip(
+        val eventId: String,
+        val bucket: Long,
+        val startMs: Long,
+        val endMs: Long,
+        val labels: List<DetectClass>,
+        val rawLabels: List<String>,
+        val objects: List<String>,
+        val score: Double,
+        val avgScore: Double,
+        val bbox: List<Double>?,
+        val status: String,
+    )
 
     data class Recordings(
         val spans: List<RecordingSpan>,
@@ -89,12 +122,14 @@ class CameraSession(
         val nowMs: Long,
         /** This phone's clock when listed. */
         val fetchedMs: Long = System.currentTimeMillis(),
+        /** Borderline clips from the analyzer waiting for user Keep/Discard review. */
+        val unsure: List<ReviewClip> = emptyList(),
     )
 
     /** Where playback was at `atMs`, as last reported; the playhead moves on
      *  from there at `speed` so it is smooth between the camera's reports. */
-    data class Playback(val positionMs: Double, val speed: Double, val paused: Boolean, val atMs: Long) {
-        fun position(nowMs: Long): Double = if (paused) positionMs else positionMs + (nowMs - atMs) * speed
+    data class Playback(val positionMs: Double, val speed: Double, val paused: Boolean, val atMs: Long, val buffering: Boolean = false) {
+        fun position(nowMs: Long): Double = if (paused || buffering) positionMs else positionMs + (nowMs - atMs) * speed
     }
 
     data class Viewers(val live: Int, val playback: Int)
@@ -105,6 +140,9 @@ class CameraSession(
      *  video shows that moment's picture), and how close a picture must be. */
     data class Scrub(val timeMs: Double, val within: Double)
 
+    /** Only the name changes in place (`applyName`); anything else is a new session. */
+    var paired by mutableStateOf(paired)
+        private set
     val id: String get() = paired.id
     val name: String get() = paired.camera.name
     val isOwner: Boolean get() = paired.role == DeviceRole.OWNER
@@ -138,15 +176,45 @@ class CameraSession(
         private set
     var cloudSegments by mutableStateOf<List<CloudSegmentMeta>>(emptyList())
         private set
+
+    /** Listing the card's recordings from before the last day (see [loadHistory]). */
+    var loadingHistory by mutableStateOf(false)
+        private set
+
+    /** Speed for playback now and the next one (1×, 2×, 4×, 8×). */
+    var playbackSpeed by mutableDoubleStateOf(1.0)
+        private set
+
+    /** Plays recordings already in cloud storage straight from the relay
+     *  (decrypted here): no camera, no WebRTC, works with the camera offline. */
+    val cloudPlayer = CloudPlayer()
+
+    /** Playing from cloud storage rather than from the camera. */
+    val isCloudPlayback: Boolean get() = mode == Mode.PLAYBACK && cloudPlayer.isActive
+
+    /** A tapped alert's time, to play once the camera can (or the cloud has it). */
+    var pendingAlertPlayMs by mutableStateOf<Long?>(null)
+        private set
+
+    /** A tapped alert asks for its recording: the camera screen opens Recordings (and clears this). */
+    var showRecordings by mutableStateOf(false)
     var talking by mutableStateOf(false)
         private set
-    var soundOn by mutableStateOf(true)
+    var soundOn by mutableStateOf(false)
         private set
     var stats by mutableStateOf<StreamStats?>(null)
         private set
     var viewers by mutableStateOf<Viewers?>(null)
         private set
     var pendingJoins by mutableStateOf<List<PendingJoin>>(emptyList())
+        private set
+
+    /** A firmware update on the camera that is running or failed. */
+    var otaStatus by mutableStateOf<OtaStatus?>(null)
+        private set
+
+    /** The last live picture seen here (small, in memory only) and when. */
+    var lastFrame by mutableStateOf<Pair<Bitmap, Long>?>(null)
         private set
 
     /** This device was removed from the camera. */
@@ -178,6 +246,13 @@ class CameraSession(
 
     var onRevoked: (() -> Unit)? = null
 
+    /** The paired camera changed in place: its name (renamed here, or by
+     *  another device), or where its cloud backups live. */
+    var onChanged: ((PairedCamera) -> Unit)? = null
+
+    /** A name to send once the control channel opens (named right after setup). */
+    private var pendingName: String? = null
+
     /** Alert settings to give the camera on every hub connect. */
     var notifySettings: (() -> NotifySettings?)? = null
 
@@ -186,10 +261,62 @@ class CameraSession(
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private val channel = CameraChannel(keys, paired.camera)
+    /** The camera's own recordings (SD card or RAM spool), as last listed. */
+    private var localSpans = listOf<RecordingSpan>()
+
+    private class Listing(val spans: List<RecordingSpan> = emptyList(), val motion: List<MotionSpan> = emptyList())
+
+    /** The card from [historyTo] back to its oldest recording, listed once per
+     *  connection; only retention (retiring the oldest) changes it. */
+    private var history = Listing()
+    private var historyTo = 0L
+    private var historyJob: Job? = null
+
+    /** How far back [history] reaches so far (0: not started); a listing cut
+     *  short carries on from here at the next refresh. */
+    private var historyFrom = 0L
+
+    /** From [historyTo] on, listed on every refresh, and when (camera clock, phone clock). */
+    private var recent = Listing()
+    private var recentNowMs = 0L
+    private var recentFetchedMs = 0L
+    private var rawCloudSegments = listOf<CloudSegmentMeta>()
+    private var cloudMotion = listOf<CloudMotionMeta>()
+
+    /** What a paired computer's detector found in the backups (web/selfhost/analyzer). */
+    private var cloudAnalysis = listOf<CloudAnalysis>()
+
+    /** User Keep/Discard feedback by eventId (server + optimistic local updates). */
+    private var cloudFeedback = HashMap<String, String>()
+    private var cloudHistoryJob: Job? = null
+    private var cloudHistoryLoaded = false
+
+    /** Whether the last refresh got the cloud's timeline ([cloudSegments] is kept either way). */
+    private var cloudListed = false
+    private val fetchedCloudThumbs = HashSet<String>()
+    private val inFlightCloudThumbs = HashSet<String>()
+    private var lastThumbFlushMs = 0L
+    /** Bumped by every play, seek and return to live: a slow reply to an older one is ignored. */
+    private var playSeq = 0
     private var hub: HubClient? = null
     private var hubJob: Job? = null
     private var hubConnected = false
-    private var wantsStream = false
+    private var streamOwners = setOf<StreamOwner>()
+    private val wantsStream: Boolean get() = streamOwners.isNotEmpty()
+
+    /** Sound plays only on the camera screen; grid tiles stay muted. */
+    private val audible: Boolean get() = soundOn && StreamOwner.SCREEN in streamOwners
+
+    /** The peer is connected but the camera sends no video or audio. */
+    private var peerStandby = false
+
+    /** From `CameraState.standby`: false on older cameras, which would stream
+     *  live video to a "standby" peer, so none is kept on the camera list. */
+    private var supportsStandby: Boolean? = null
+
+    /** Remembered, so the pan/tilt pad shows at once on reopening, before
+     *  the camera's state comes back. */
+    private var cachedHasPtz = context.getSharedPreferences(Prefs.FILE, Context.MODE_PRIVATE).getBoolean(ptzKey(paired.id), false)
 
     /** The app is on screen; off (alerts keep the hub in the background), no stream. */
     private var foreground = true
@@ -199,6 +326,11 @@ class CameraSession(
     private var nextId = 1L
     private val waiting = HashMap<Long, CompletableDeferred<ControlMsg>>()
     private var retryJob: Job? = null
+    private var offerJob: Job? = null
+    private var graceJob: Job? = null
+    private var stateSyncJob: Job? = null
+    private var liveJob: Job? = null
+    private var thumbBumpJob: Job? = null
     private var statsJob: Job? = null
     private var boxesExpiry: Job? = null
     private var thumbReq = 0L
@@ -213,11 +345,63 @@ class CameraSession(
      *  quick tap can let go before it answers, and the mic must then stay off. */
     private var wantsTalk = false
 
+    /** Timestamp to fall back to camera WebRTC if cloud fails before first frame. */
+    private var cloudFallbackMs: Long? = null
+    private var cloudFallbackSeq: Int = 0
+
+    init {
+        cloudPlayer.onPosition = { pos, speed, paused ->
+            if (isCloudPlayback) {
+                if (!cloudPlayer.isLoading) cloudFallbackMs = null
+                playback = Playback(pos, speed, paused, System.currentTimeMillis(), cloudPlayer.isLoading)
+            }
+        }
+        cloudPlayer.onEnded = {
+            if (isCloudPlayback) {
+                cloudFallbackMs = null
+                cloudPlayer.stop()
+                setMode(Mode.LIVE)
+                resumeLiveIfStandby()
+                notice = Notice("Reached the end of recordings.", false)
+            }
+        }
+        cloudPlayer.onError = { err ->
+            val fallback = cloudFallbackMs
+            val fallbackSeq = cloudFallbackSeq
+            cloudFallbackMs = null
+            DebugLog.error("cloud", "[$name] $err")
+            cloudPlayer.stop()
+            if (fallback != null && fallbackSeq == playSeq && controlReady && onCard(fallback)) {
+                DebugLog.info("playback", "[$name] Cloud failed before start; falling back to camera at $fallback")
+                scope.launch { playFromCamera(fallback, playback?.speed ?: playbackSpeed, fallbackSeq, allowCloudFallback = false) }
+            } else {
+                if (mode == Mode.PLAYBACK) setMode(Mode.LIVE)
+                resumeLiveIfStandby()
+                notice = Notice(err, true)
+            }
+        }
+    }
+
+    private fun resumeLiveIfStandby() {
+        if (wantsStream && peerStandby && controlReady) {
+            enterLiveFromStandby(streamGeneration)
+        } else if (!peerStandby) {
+            peer?.setSoundOn(audible)
+        }
+    }
+
     // MARK: lifecycle
+
+    /** Whether the camera has pan and tilt (its state once known, else as last seen). */
+    val hasPtz: Boolean get() = state?.let { it.ptz != null } ?: cachedHasPtz
 
     /** Connect to the hub (app in the foreground, or alerts on). */
     fun activate() {
-        if (hub != null || revoked) return
+        if (revoked) return
+        if (hub != null) {
+            if (peer == null) startStreamIfPossible()
+            return
+        }
         val h = HubClient(paired.server, paired.camera.hubId, HubClient.Credentials.Device(keys))
         hub = h
         hubJob = scope.launch { h.events.collect { onHub(it) } }
@@ -226,8 +410,25 @@ class CameraSession(
         scope.launch { runCatching { IceCache.servers(paired.server, paired.camera.hubId, keys) } }
     }
 
+    /** The phone switched networks or came back online: drop a hub socket
+     *  that may be stuck on the old one, and restart a stream that isn't up
+     *  yet once the new socket connects. */
+    fun networkChanged() {
+        if (revoked) return
+        hub?.let {
+            hubConnected = false
+            it.reconnectNow()
+        }
+        if (status != Status.LIVE) {
+            stopStream()
+            if (wantsStream && foreground) set(Status.RECONNECTING, "Reconnecting…")
+        }
+    }
+
     /** Drop everything (app in the background, alerts off). */
     fun deactivate() {
+        cloudPlayer.stop()
+        cloud?.second?.clearSegmentCache()
         stopStream()
         hubJob?.cancel()
         hubJob = null
@@ -249,22 +450,61 @@ class CameraSession(
         foreground = on
         if (on) {
             activate()
-            if (wantsStream && peer == null) startStreamIfPossible()
         } else {
+            cloudPlayer.stop()
+            cloud?.second?.clearSegmentCache()
             stopStream()
-            if (wantsStream) set(Status.IDLE, null)
+            set(Status.IDLE, null)
         }
     }
 
-    /** The camera screen appeared / disappeared. */
-    fun setWantsStream(on: Boolean) {
-        wantsStream = on
+    /** A view showing the live video appeared / disappeared. */
+    fun setWantsStream(on: Boolean, by: StreamOwner = StreamOwner.SCREEN) {
+        streamOwners = if (on) streamOwners + by else streamOwners - by
         if (on) {
             activate()
-            if (peer == null) startStreamIfPossible()
+            if (online == false) {
+                set(Status.OFFLINE, "The camera is offline.")
+                return
+            }
+            val p = peer
+            when {
+                p == null -> startStreamIfPossible()
+                peerStandby -> if (controlReady) enterLiveFromStandby(streamGeneration) else if (status != Status.RECONNECTING) set(Status.CONNECTING, "Connecting…")
+                // Already connecting, live.
+                status != Status.LIVE -> if (status != Status.RECONNECTING) set(Status.CONNECTING, "Connecting…")
+                else -> p.setSoundOn(audible)
+            }
+        } else if (wantsStream) {
+            if (by != StreamOwner.SCREEN) return
+            // The camera screen closed but the grid still shows this camera
+            // live: stop only what belongs to the screen.
+            talk(false)
+            scrub = null
+            if (!peerStandby) peer?.setSoundOn(audible)
+            if (mode == Mode.PLAYBACK) goLive()
         } else {
-            stopStream()
-            status = Status.IDLE
+            liveJob?.cancel()
+            retryJob?.cancel()
+            statsJob?.cancel()
+            talk(false)
+            cloudPlayer.stop()
+            playSeq++
+            setMode(Mode.LIVE)
+            stats = null
+            scrub = null
+            setBoxes(emptyList())
+            val p = peer
+            if (p != null && controlReady && supportsStandby == true) {
+                // Keep ICE, DTLS and the channels up, so opening it again is instant.
+                peerStandby = true
+                p.setSoundOn(false)
+                set(Status.IDLE, null)
+                scope.launch { runCatching { request(ControlMsg.Standby, 4_000) } }
+            } else {
+                stopStream()
+                set(Status.IDLE, null)
+            }
         }
     }
 
@@ -272,7 +512,7 @@ class CameraSession(
 
     fun setSound(on: Boolean) {
         soundOn = on
-        peer?.setSoundOn(on)
+        if (isCloudPlayback) cloudPlayer.setMuted(!audible) else if (!peerStandby) peer?.setSoundOn(audible)
     }
 
     // MARK: hub
@@ -281,11 +521,13 @@ class CameraSession(
         when (e) {
             HubClient.Event.Connecting -> if (status != Status.LIVE && wantsStream && foreground) set(Status.CONNECTING, "Connecting…")
             is HubClient.Event.Connected -> {
+                DebugLog.info("hub", "[$name] Hub connected")
                 hubConnected = true
                 sendNotify()
             }
             is HubClient.Event.Frame -> onHubFrame(e.frame)
             is HubClient.Event.Disconnected -> {
+                DebugLog.warn("hub", "[$name] Hub disconnected")
                 hubConnected = false
                 if (wantsStream && foreground && status != Status.LIVE) set(Status.RECONNECTING, "Reconnecting…")
             }
@@ -314,7 +556,7 @@ class CameraSession(
                         stopStream()
                         if (wantsStream && foreground) set(Status.OFFLINE, "The camera is offline.")
                     }
-                } else if (wantsStream && peer == null) {
+                } else if (peer == null) {
                     startStreamIfPossible()
                 }
             }
@@ -353,16 +595,16 @@ class CameraSession(
                     try {
                         p.accept(msg.sdp)
                     } catch (e: Exception) {
-                        set(Status.FAILED, "The camera's answer was not usable.")
-                        scheduleRetry(3_000)
+                        if (wantsStream) set(Status.FAILED, "The camera's answer was not usable.")
+                        scheduleRetry(if (wantsStream) 3_000 else 6_000)
                     }
                 }
             }
             is SealedMsg.Error -> {
                 if (msg.session != null && msg.session != session) return
-                set(if (msg.code == ErrorCode.BUSY) Status.RECONNECTING else Status.FAILED, msg.message)
+                if (wantsStream) set(if (msg.code == ErrorCode.BUSY) Status.RECONNECTING else Status.FAILED, msg.message)
                 stopPeer()
-                scheduleRetry(if (msg.code == ErrorCode.BUSY) 6_000 else 4_000)
+                scheduleRetry(if (msg.code == ErrorCode.BUSY) 6_000 else if (wantsStream) 4_000 else 8_000)
             }
             is SealedMsg.Event -> when (msg.event) {
                 is CameraEvent.MotionStarted -> {
@@ -372,10 +614,13 @@ class CameraSession(
                 is CameraEvent.MotionEnded -> {
                     motion = false
                     setBoxes(emptyList())
+                    onAlert?.invoke(msg)
                     if (controlReady) scope.launch { refreshRecordings() }
                 }
                 CameraEvent.Unknown -> {}
             }
+            // The camera's own alert, with the picture's key (Alerts.onAlert).
+            is SealedMsg.Alert -> onAlert?.invoke(msg)
             is SealedMsg.JoinRequest -> {
                 if (addPending(msg.request)) onAlert?.invoke(msg)
             }
@@ -412,7 +657,7 @@ class CameraSession(
     }
 
     private fun startStreamIfPossible(force: Boolean = false) {
-        if (!wantsStream || !foreground || !hubConnected || online == false || (!force && peer != null)) return
+        if (!foreground || !hubConnected || online == false || (!wantsStream && supportsStandby == false) || (!force && peer != null)) return
         startStream()
     }
 
@@ -422,32 +667,79 @@ class CameraSession(
         val generation = streamGeneration
         val s = "s-${randomBytes(6).b64u()}"
         session = s
-        if (status != Status.RECONNECTING) set(Status.CONNECTING, "Connecting…")
-        scope.launch {
+        peerStandby = !wantsStream
+        if (wantsStream && status != Status.RECONNECTING) set(Status.CONNECTING, "Connecting…")
+        offerJob = scope.launch {
             try {
                 val ice = IceCache.servers(paired.server, paired.camera.hubId, keys)
                 if (generation != streamGeneration) return@launch
                 val p = Peer(ice) { e -> scope.launch { onPeer(e, generation) } }
-                p.setSoundOn(soundOn)
+                p.setSoundOn(false)
                 p.attach(grabber, mode == Mode.PLAYBACK)
                 peer = p
                 val sdp = p.makeOffer()
                 val h = hub
                 if (generation != streamGeneration || h == null) return@launch
-                val frame = withContext(Dispatchers.Default) { channel.seal(SealedMsg.Offer(s, sdp)) }
+                // Asked again after gathering: the camera may have been opened meanwhile.
+                val standby = !wantsStream
+                peerStandby = standby
+                p.setSoundOn(!standby && audible)
+                val frame = withContext(Dispatchers.Default) { channel.seal(SealedMsg.Offer(s, sdp, standby)) }
                 if (!h.send(frame)) throw CameraError.NotConnected()
                 delay(10_000)
                 if (generation == streamGeneration && peer?.hasAnswer == false) {
-                    set(Status.RECONNECTING, "No answer from the camera. Retrying…")
+                    if (wantsStream) set(Status.RECONNECTING, "No answer from the camera. Retrying…")
                     startStream()
                 }
             } catch (e: kotlinx.coroutines.CancellationException) {
                 throw e
             } catch (e: Exception) {
                 if (generation != streamGeneration) return@launch
-                set(Status.RECONNECTING, e.message ?: "Couldn't connect.")
+                if (wantsStream) set(Status.RECONNECTING, streamErrorMessage(e))
                 stopPeer()
-                scheduleRetry(3_000)
+                scheduleRetry(if (wantsStream) 3_000 else 8_000)
+            }
+        }
+    }
+
+    /** What to say while retrying: no raw network exceptions. */
+    private fun streamErrorMessage(e: Exception): String = when (e) {
+        is CameraError -> e.message ?: "Reconnecting…"
+        is IOException -> "Reconnecting…"
+        else -> "Connection failed. Retrying…"
+    }
+
+    /** Turn a connected standby peer live: one round trip. */
+    private fun enterLiveFromStandby(generation: Int) {
+        liveJob?.cancel()
+        if (status != Status.LIVE && status != Status.RECONNECTING) set(Status.CONNECTING, "Connecting…")
+        liveJob = scope.launch {
+            try {
+                request(ControlMsg.Live, 4_000)
+                if (generation != streamGeneration) return@launch
+                if (!wantsStream) {
+                    // Closed again while `live` was on its way: back to standby.
+                    peerStandby = true
+                    peer?.setSoundOn(false)
+                    runCatching { request(ControlMsg.Standby, 4_000) }
+                    return@launch
+                }
+                peerStandby = false
+                peer?.setSoundOn(audible)
+                set(Status.LIVE, null)
+                startStats()
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (e: CameraError.Camera) {
+                if (generation != streamGeneration || !wantsStream) return@launch
+                set(Status.RECONNECTING, e.message)
+                delay(5_000)
+                if (generation != streamGeneration || !wantsStream) return@launch
+                if (controlReady && peerStandby) enterLiveFromStandby(generation) else startStreamIfPossible(force = true)
+            } catch (e: Exception) {
+                if (generation != streamGeneration || !wantsStream) return@launch
+                set(Status.RECONNECTING, "Reconnecting…")
+                startStream()
             }
         }
     }
@@ -456,35 +748,93 @@ class CameraSession(
         if (generation != streamGeneration) return
         val p = peer ?: return
         when (e) {
-            is PeerEvent.Candidate -> p.noteCandidate(e.useful)
+            is PeerEvent.Candidate -> p.noteCandidate(e.srflx, e.relay)
             PeerEvent.GatheringComplete -> p.noteGatheringComplete()
-            is PeerEvent.Connection -> when (e.state) {
+            is PeerEvent.Path -> DebugLog.info("webrtc", "[$name] Path: ${e.description} (${if (e.relayed) "through TURN" else "direct"})")
+            is PeerEvent.Connection -> when (e.state.also { DebugLog.info("webrtc", "[$name] Peer connection -> $it") }) {
                 PeerConnectionState.CONNECTED -> {
-                    set(Status.LIVE, null)
-                    startStats()
+                    graceJob?.cancel()
+                    graceJob = null
+                    if (wantsStream && !peerStandby) {
+                        p.setSoundOn(audible)
+                        set(Status.LIVE, null)
+                        startStats()
+                    }
+                    if (!controlReady && p.isControlOpen) onControlOpen(generation)
                 }
-                PeerConnectionState.FAILED, PeerConnectionState.DISCONNECTED -> {
-                    set(Status.RECONNECTING, "Connection lost. Reconnecting…")
+                PeerConnectionState.DISCONNECTED -> {
+                    // Often brief (a Wi-Fi hiccup, a roam between access
+                    // points): give it 3 s to come back before starting over.
+                    if (graceJob != null) return
+                    graceJob = scope.launch {
+                        delay(3_000)
+                        graceJob = null
+                        if (generation != streamGeneration) return@launch
+                        if (wantsStream) set(Status.RECONNECTING, "Connection lost. Reconnecting…")
+                        stopPeer()
+                        scheduleRetry(if (wantsStream) 1_000 else 5_000)
+                    }
+                }
+                PeerConnectionState.FAILED -> {
+                    if (wantsStream) set(Status.RECONNECTING, "Connection lost. Reconnecting…")
                     stopPeer()
-                    scheduleRetry(1_500)
+                    scheduleRetry(if (wantsStream) 1_500 else 5_000)
                 }
                 else -> {}
             }
-            PeerEvent.ControlOpen -> {
-                controlReady = true
-                scope.launch {
-                    refreshState()
-                    refreshRecordings()
-                    if (isOwner) runCatching { listDevices() }
-                }
-            }
+            PeerEvent.ControlOpen -> onControlOpen(generation)
             PeerEvent.ControlClosed -> {
                 controlReady = false
+                stateSyncJob?.cancel()
                 failWaiting()
             }
             is PeerEvent.Control -> onControl(e.data)
             PeerEvent.ThumbsOpen -> thumbsOpen = true
             is PeerEvent.Thumb -> onThumb(e.data)
+        }
+    }
+
+    private fun onControlOpen(generation: Int) {
+        if (controlReady) return
+        controlReady = true
+        DebugLog.info("webrtc", "[$name] Control channel open")
+        if (wantsStream && peerStandby) enterLiveFromStandby(generation)
+        // An alert tapped while connecting: play it now (the camera plays
+        // the segment it is still writing, on the card or its RAM spool).
+        pendingAlertPlayMs?.let { at ->
+            pendingAlertPlayMs = null
+            scope.launch { play(at.toDouble()) }
+        }
+        stateSyncJob?.cancel()
+        stateSyncJob = scope.launch {
+            syncInitialState(generation)
+            if (generation != streamGeneration || !controlReady) return@launch
+            sendPendingName()
+            refreshRecordings()
+            if (thumbnailsReady && latestPicture == null) wantLatestThumb()
+            if (isOwner) runCatching { listDevices() }
+        }
+    }
+
+    /** The camera's state, retried a few times: a reply lost in the first
+     *  burst of video must not leave it unknown (that hides the controls). */
+    private suspend fun syncInitialState(generation: Int) {
+        val hadState = state != null
+        for (attempt in 0 until 5) {
+            if (generation != streamGeneration || !controlReady) return
+            val reply = try {
+                request(ControlMsg.GetState, 4_000)
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                if (e is TimeoutCancellationException) null else throw e
+            } catch (_: Exception) {
+                null
+            }
+            if (reply is ControlMsg.State) {
+                applyState(reply.state)
+                return
+            }
+            if (hadState) return
+            delay(minOf(attempt + 1, 3) * 1_000L)
         }
     }
 
@@ -497,6 +847,15 @@ class CameraSession(
     }
 
     private fun stopPeer() {
+        offerJob?.cancel()
+        graceJob?.cancel()
+        graceJob = null
+        stateSyncJob?.cancel()
+        liveJob?.cancel()
+        thumbFlush?.cancel()
+        thumbFlush = null
+        thumbBumpJob?.cancel()
+        thumbBumpJob = null
         statsJob?.cancel()
         val s = session
         val h = hub
@@ -508,15 +867,21 @@ class CameraSession(
         peer = null
         grabber.clear()
         session = null
+        peerStandby = false
         controlReady = false
+        resetHistory()
         thumbsOpen = false
         thumbWants = emptyList()
         scrub = null
         failWaiting()
         talking = false
         wantsTalk = false
-        mode = Mode.LIVE
-        playback = null
+        // Cloud playback needs no peer: it carries on.
+        if (!isCloudPlayback) {
+            playSeq++
+            mode = Mode.LIVE
+            playback = null
+        }
         stats = null
         viewers = null
         setBoxes(emptyList())
@@ -556,6 +921,12 @@ class CameraSession(
             return
         }
         when (val m = f.msg) {
+            is ControlMsg.State -> applyState(m.state)
+            is ControlMsg.Name -> applyName(m.name)
+            is ControlMsg.OtaProgress -> {
+                otaStatus = m.status
+                state = state?.copy(ota = m.status)
+            }
             is ControlMsg.Motion -> {
                 motion = m.active
                 if (!m.active) setBoxes(emptyList())
@@ -567,6 +938,15 @@ class CameraSession(
             ControlMsg.PlaybackEnded -> {
                 notice = Notice("Reached the end of the recording.", false)
                 setMode(Mode.LIVE)
+                // If playback started from standby on an older camera firmware,
+                // explicitly send `live` so the live stream resumes cleanly.
+                if (wantsStream && controlReady) {
+                    scope.launch {
+                        runCatching { request(ControlMsg.Live, 4_000) }
+                        peerStandby = false
+                        peer?.setSoundOn(audible)
+                    }
+                }
             }
             is ControlMsg.Viewers -> viewers = Viewers(m.live, m.playback)
             is ControlMsg.Privacy -> {
@@ -578,10 +958,7 @@ class CameraSession(
             }
             is ControlMsg.JoinRequest -> addPending(m.request)
             is ControlMsg.StorageConfigMsg -> state = state?.copy(storage = m.config)
-            is ControlMsg.StorageStatsMsg -> {
-                storageStats = m.stats
-                state = state?.copy(storageStats = m.stats)
-            }
+            is ControlMsg.StorageStatsMsg -> applyStorageStats(m.stats)
             else -> {}
         }
     }
@@ -621,56 +998,340 @@ class CameraSession(
         null
     }
 
+    private fun applyState(s: CameraState) {
+        state = s
+        supportsStandby = s.standby
+        val ptz = s.ptz != null
+        if (cachedHasPtz != ptz) {
+            cachedHasPtz = ptz
+            context.getSharedPreferences(Prefs.FILE, Context.MODE_PRIVATE).edit().putBoolean(ptzKey(id), ptz).apply()
+        }
+        // While `startUpdate` is on its way, keep showing "checking".
+        otaStatus = s.ota ?: otaStatus.takeIf { it == OtaStatus.Checking }
+        s.name?.let { if (pendingName == null) applyName(it) }
+        viewers = Viewers(s.viewers - s.playbackViewers, s.playbackViewers)
+        // An older camera ignores `standby` and streams at once: on the camera
+        // list, don't keep a stream nobody sees.
+        if (!wantsStream && peerStandby && !s.standby) stopStream()
+    }
+
     suspend fun refreshState() {
         val s = (run(ControlMsg.GetState) as? ControlMsg.State)?.state ?: return
-        state = s
-        viewers = Viewers(s.viewers - s.playbackViewers, s.playbackViewers)
+        applyState(s)
     }
 
-    private val cloudClient: CloudClient? by lazy {
-        val sig = paired.camera.sigPub.fromB64u() ?: return@lazy null
-        CloudClient(paired.server, paired.camera.hubId, sig, keys)
-    }
+    @Volatile
+    private var cloud: Pair<String, CloudClient>? = null
 
-    suspend fun refreshRecordings() {
+    /** Cloud backups: on the camera's own storage server when it has one, else the relay. */
+    private val cloudClient: CloudClient?
+        get() {
+            val server = paired.cloudServer ?: paired.server
+            cloud?.let { (s, c) -> if (s == server) return c }
+            val sig = paired.camera.sigPub.fromB64u() ?: return null
+            return CloudClient(server, paired.camera.hubId, sig, keys).also { cloud = server to it }
+        }
+
+    /** Everything on the camera's card (when connected) merged with cloud storage
+     *  (works with the camera offline). The last 24 h loads immediately; older
+     *  days from both the card and cloud load in the background ([loadHistory],
+     *  [loadCloudHistory]), or again when `full` (pull to refresh). */
+    suspend fun refreshRecordings(full: Boolean = false) {
         val nowMs = System.currentTimeMillis()
-        val sinceMs = (nowMs - 86_400_000L).coerceAtLeast(0L)
-        val mergedSpans = ArrayList<RecordingSpan>()
-        val mergedMotion = ArrayList<MotionSpan>()
-        var effectiveNow = nowMs
+        val dayAgo = (nowMs - DAY_MS).coerceAtLeast(0L)
+        // A connection left open for days: list the days since in chunks too.
+        if (full || (historyTo > 0 && nowMs - historyTo > 2 * DAY_MS)) resetHistory()
+        if (historyTo == 0L) historyTo = dayAgo
 
-        if (controlReady) {
-            val r = runCatching { request(ControlMsg.ListRecordings(sinceMs, nowMs)) }.getOrNull() as? ControlMsg.Recordings
-            if (r != null) {
-                mergedSpans.addAll(r.spans)
-                mergedMotion.addAll(r.motion)
-                effectiveNow = r.nowMs
-            }
-        }
-        val cloud = withContext(Dispatchers.IO) { runCatching { cloudClient?.loadTimeline(sinceMs) }.getOrNull() }
+        val r = if (controlReady) runCatching { request(ControlMsg.ListRecordings(historyTo, nowMs)) }.getOrNull() as? ControlMsg.Recordings else null
+        // A reply lost while connected (a blip on mobile data) keeps the last listing.
+        recent = if (r != null) Listing(r.spans, r.motion) else if (controlReady) recent else Listing()
+        recentNowMs = r?.nowMs ?: nowMs
+        recentFetchedMs = System.currentTimeMillis()
+        val cloudSince = if (cloudHistoryLoaded && !full) 0L else dayAgo
+        val cloud = withContext(Dispatchers.IO) { runCatching { cloudClient?.loadTimeline(cloudSince) }.getOrNull() }
         if (cloud != null) {
-            cloudSegments = cloud.first
-            for (s in cloud.first) mergedSpans.add(RecordingSpan(s.startMs, s.endMs))
-            for (m in cloud.second) {
-                if (mergedMotion.none { kotlin.math.abs(it.startMs - m.startMs) < 2_000L }) {
-                    mergedMotion.add(MotionSpan(m.startMs, m.endMs, m.peak))
+            rawCloudSegments = mergeCloudSegments(if (cloudSince == 0L) emptyList() else rawCloudSegments, cloud.first)
+            cloudMotion = mergeCloudMotion(if (cloudSince == 0L) emptyList() else cloudMotion, cloud.second)
+        }
+        cloudListed = cloud != null || rawCloudSegments.isNotEmpty()
+        if (cloud != null) {
+            withContext(Dispatchers.IO) {
+                runCatching { cloudClient?.loadAnalysis(cloudSince) }
+                    .onFailure { Log.w(TAG, "Cloud analysis not loaded: $it") }
+                    .getOrNull()
+            }?.let { loaded ->
+                val merged = mergeCloudAnalysis(if (cloudSince == 0L) emptyList() else cloudAnalysis, loaded)
+                if (merged.size != cloudAnalysis.size) Log.i(TAG, "Cloud analysis: ${merged.size} hours, ${merged.sumOf { a -> a.events.size }} events")
+                cloudAnalysis = merged
+            }
+            withContext(Dispatchers.IO) {
+                runCatching { cloudClient?.loadFeedback() }.getOrNull()
+            }?.let { items ->
+                for (it in items) cloudFeedback[it.eventId] = it.decision
+            }
+            if (!cloudHistoryLoaded && cloudHistoryJob == null) {
+                cloudHistoryJob = scope.launch { loadCloudHistory() }
+            }
+        }
+        if (r != null && historyJob == null) {
+            val to = historyTo
+            historyJob = scope.launch { loadHistory(to) }
+        }
+        publishRecordings()
+    }
+
+    /** Load all older cloud manifests and analysis beyond the last 24 h so
+     *  multi-day scrolling and scrubbing always find kept cloud clips. */
+    private suspend fun loadCloudHistory() {
+        try {
+            val client = cloudClient ?: return
+            val all = withContext(Dispatchers.IO) { runCatching { client.loadTimeline(0L) }.getOrNull() }
+            if (all != null) {
+                rawCloudSegments = all.first
+                cloudMotion = all.second
+                cloudListed = true
+            }
+            val analysis = withContext(Dispatchers.IO) { runCatching { client.loadAnalysis(0L) }.getOrNull() }
+            if (analysis != null) {
+                cloudAnalysis = analysis
+            }
+            cloudHistoryLoaded = all != null
+            publishRecordings()
+        } finally {
+            cloudHistoryJob = null
+        }
+    }
+
+    private fun mergeCloudSegments(existing: List<CloudSegmentMeta>, fresh: List<CloudSegmentMeta>): List<CloudSegmentMeta> {
+        if (existing.isEmpty()) return fresh
+        val byStart = LinkedHashMap<Long, CloudSegmentMeta>(existing.size + fresh.size)
+        for (s in existing) byStart[s.startMs] = s
+        for (s in fresh) byStart[s.startMs] = s
+        return byStart.values.sortedBy { it.startMs }
+    }
+
+    private fun mergeCloudMotion(existing: List<CloudMotionMeta>, fresh: List<CloudMotionMeta>): List<CloudMotionMeta> {
+        if (existing.isEmpty()) return fresh
+        val byStart = LinkedHashMap<Long, CloudMotionMeta>(existing.size + fresh.size)
+        for (m in existing) byStart[m.startMs] = m
+        for (m in fresh) byStart[m.startMs] = m
+        return byStart.values.sortedBy { it.startMs }
+    }
+
+    private fun mergeCloudAnalysis(existing: List<CloudAnalysis>, fresh: List<CloudAnalysis>): List<CloudAnalysis> {
+        if (existing.isEmpty()) return fresh
+        val byBucket = LinkedHashMap<Long, CloudAnalysis>(existing.size + fresh.size)
+        for (a in existing) byBucket[a.bucket] = a
+        for (a in fresh) byBucket[a.bucket] = a
+        return byBucket.values.sortedBy { it.bucket }
+    }
+
+    /** The card's recordings from before `to`, newest day first, each shown as
+     *  it comes. A day per request: one reply has to fit in a data channel
+     *  message (256 KB), and a busy week of motion events doesn't. */
+    private suspend fun loadHistory(to: Long) {
+        loadingHistory = true
+        try {
+            refreshStorageStats()
+            val oldest = storageStats?.localOldestMs
+            if (oldest == null) {
+                // A camera that doesn't say where its card starts: ask for all of it at once.
+                val r = runCatching { request(ControlMsg.ListRecordings(null, to), 15_000) }.getOrNull() as? ControlMsg.Recordings
+                if (historyTo != to) return
+                if (r == null) {
+                    historyJob = null
+                    return
+                }
+                history = Listing(r.spans, r.motion)
+                publishRecordings()
+                return
+            }
+            var end = if (historyFrom > 0) historyFrom else to
+            var failures = 0
+            while (end > oldest && controlReady) {
+                val start = maxOf(oldest, end - DAY_MS)
+                val r = runCatching { request(ControlMsg.ListRecordings(start, end)) }.getOrNull() as? ControlMsg.Recordings
+                if (historyTo != to) return
+                if (r == null) {
+                    // A reply lost on a blip (mobile data): the same day again shortly.
+                    if (++failures > 3) break
+                    delay(2_000L * failures)
+                    continue
+                }
+                failures = 0
+                history = Listing(r.spans + history.spans, r.motion + history.motion)
+                historyFrom = start
+                publishRecordings()
+                end = start
+            }
+            if (end > oldest) {
+                // Cut short: the next refresh carries on from [historyFrom].
+                DebugLog.warn("playback", "[$name] Listing the card stopped at ${java.util.Date(end)}; will carry on")
+                historyJob = null
+                return
+            }
+            DebugLog.info("playback", "[$name] Listed the card back to ${java.util.Date(oldest)}: ${history.spans.size} spans, ${history.motion.size} motion events")
+        } finally {
+            if (historyTo == to) loadingHistory = false
+        }
+    }
+
+    /** Forget the older days (disconnected, or a full refresh). */
+    private fun resetHistory() {
+        historyJob?.cancel()
+        historyJob = null
+        cloudHistoryJob?.cancel()
+        cloudHistoryJob = null
+        cloudHistoryLoaded = false
+        history = Listing()
+        historyTo = 0L
+        historyFrom = 0L
+        loadingHistory = false
+    }
+
+    /** User Keep / Discard review for an Unsure clip: updates the timeline
+     *  optimistically and sends feedback to the self-hosted analyzer so it
+     *  keeps/prunes the clip and calibrates future certainty. */
+    fun reviewClip(clip: ReviewClip, keep: Boolean) {
+        val decision = if (keep) "keep" else "discard"
+        val prev = cloudFeedback[clip.eventId]
+        cloudFeedback[clip.eventId] = decision
+        publishRecordings()
+        scope.launch {
+            val client = cloudClient
+            if (client == null) {
+                notice = Notice("Cloud storage not configured.", true)
+                return@launch
+            }
+            val ok = withContext(Dispatchers.IO) {
+                runCatching {
+                    client.submitFeedback(
+                        ClipFeedbackItem(
+                            eventId = clip.eventId,
+                            bucket = clip.bucket,
+                            startMs = clip.startMs,
+                            endMs = clip.endMs,
+                            decision = decision,
+                            labels = clip.rawLabels,
+                            objects = clip.objects,
+                            score = clip.score,
+                            bbox = clip.bbox,
+                        ),
+                    )
+                }.onFailure { Log.w(TAG, "Feedback failed: $it") }.isSuccess
+            }
+            if (ok) {
+                notice = Notice(if (keep) "Clip kept — improving future certainty." else "Clip discarded — will be pruned.", false)
+            } else {
+                if (prev == null) cloudFeedback.remove(clip.eventId) else cloudFeedback[clip.eventId] = prev
+                publishRecordings()
+                notice = Notice("Couldn't save decision. Check connection to storage server.", true)
+            }
+        }
+    }
+
+    /** Merge the card's history, its last day and the cloud's into [recordings]. */
+    private fun publishRecordings() {
+        val spans = ArrayList<RecordingSpan>(history.spans.size + recent.spans.size)
+        spans.addAll(history.spans)
+        spans.addAll(recent.spans)
+        localSpans = spans.toList()
+        // Exclude segments pruned by the self-hosted analyzer so the timeline never shows ghost footage.
+        val prunedStarts = HashSet<Long>()
+        for (a in cloudAnalysis) prunedStarts.addAll(a.prunedStarts)
+        val activeCloud = if (prunedStarts.isEmpty()) rawCloudSegments else rawCloudSegments.filter { it.startMs !in prunedStarts }
+        cloudSegments = activeCloud
+        // A segment or event across the boundary between two listings comes in both.
+        val motion = ArrayList((history.motion + recent.motion).distinctBy { it.startMs })
+        if (cloudListed) {
+            for (seg in activeCloud) spans.add(RecordingSpan(seg.startMs, seg.endMs))
+            for (m in cloudMotion) {
+                if (motion.none { kotlin.math.abs(it.startMs - m.startMs) < 2_000L }) {
+                    motion.add(MotionSpan(m.startMs, m.endMs, m.peak, m.labels.map(DetectClass::of)))
                 }
             }
         }
-        if (mergedSpans.isNotEmpty() || mergedMotion.isNotEmpty()) {
-            mergedSpans.sortBy { it.startMs }
-            val coalesced = ArrayList<RecordingSpan>()
-            for (s in mergedSpans) {
-                val last = coalesced.lastOrNull()
-                if (last != null && s.startMs <= last.endMs + 3_000L) {
-                    coalesced[coalesced.lastIndex] = last.copy(endMs = maxOf(last.endMs, s.endMs))
+        val unsure = applyAnalysis(motion)
+        if (spans.isEmpty() && motion.isEmpty() && unsure.isEmpty()) return
+        spans.sortBy { it.startMs }
+        val coalesced = ArrayList<RecordingSpan>()
+        for (sp in spans) {
+            val last = coalesced.lastOrNull()
+            if (last != null && sp.startMs <= last.endMs + 3_000L) {
+                coalesced[coalesced.lastIndex] = last.copy(endMs = maxOf(last.endMs, sp.endMs))
+            } else {
+                coalesced.add(sp)
+            }
+        }
+        motion.sortBy { it.startMs }
+        // Motion of the same kind less than 2 minutes apart is one event, so
+        // sitting in front of the camera shows as one span, not dozens of clips.
+        val grouped = ArrayList<MotionSpan>()
+        for (m in motion) {
+            val last = grouped.lastOrNull()
+            if (last != null) {
+                val prev = last.labels.filter { it != DetectClass.UNKNOWN }.toSet()
+                val next = m.labels.filter { it != DetectClass.UNKNOWN }.toSet()
+                val compatible = prev.isEmpty() || next.isEmpty() || prev.intersect(next).isNotEmpty()
+                if (m.startMs <= last.endMs + 120_000 && compatible) {
+                    val labels = prev + next
+                    grouped[grouped.lastIndex] = last.copy(
+                        endMs = maxOf(last.endMs, m.endMs),
+                        peakPermille = maxOf(last.peakPermille, m.peakPermille),
+                        labels = DetectClass.choices.filter { it in labels },
+                    )
+                    continue
+                }
+            }
+            grouped.add(m)
+        }
+        recordings = Recordings(coalesced, grouped, recentNowMs, recentFetchedMs, unsure.sortedByDescending { it.startMs })
+    }
+
+    /** Where the computer's detector has looked, its findings stand in for the
+     *  camera's: motion it found nothing in (a fan, light changing) goes,
+     *  confirmed/kept person & pet clips come in, and borderline clips go to
+     *  the returned Unsure list for quick human review. */
+    private fun applyAnalysis(motion: MutableList<MotionSpan>): List<ReviewClip> {
+        if (cloudAnalysis.isEmpty()) return emptyList()
+        val looked = cloudAnalysis.flatMap { it.analyzed }
+        val camera = motion.toList()
+        motion.removeAll { m -> looked.any { (a, b) -> m.startMs in (a - 1_000)..(b + 1_000) } }
+        val unsure = ArrayList<ReviewClip>()
+        for (a in cloudAnalysis) {
+            for (e in a.events) {
+                val eid = e.eventId ?: "${a.bucket}:${e.startMs}"
+                val effStatus = when (cloudFeedback[eid]) {
+                    "keep" -> "kept"
+                    "discard" -> "discarded"
+                    else -> e.status
+                }
+                if (effStatus == "discarded") continue
+                val classes = e.labels.map(DetectClass::of).distinct()
+                if (effStatus == "unsure") {
+                    unsure.add(
+                        ReviewClip(
+                            eventId = eid,
+                            bucket = a.bucket,
+                            startMs = e.startMs,
+                            endMs = e.endMs,
+                            labels = classes,
+                            rawLabels = e.labels,
+                            objects = e.objects,
+                            score = e.score,
+                            avgScore = e.avgScore ?: e.score,
+                            bbox = e.bbox,
+                            status = effStatus,
+                        ),
+                    )
                 } else {
-                    coalesced.add(s)
+                    val peak = camera.filter { it.startMs <= e.endMs && it.endMs >= e.startMs }.maxOfOrNull { it.peakPermille } ?: 0L
+                    motion.add(MotionSpan(e.startMs, e.endMs, peak, classes))
                 }
             }
-            mergedMotion.sortBy { it.startMs }
-            recordings = Recordings(coalesced, mergedMotion, effectiveNow)
         }
+        return unsure
     }
 
     suspend fun setStorageConfig(config: StorageConfig): Boolean {
@@ -687,8 +1348,17 @@ class CameraSession(
 
     suspend fun refreshStorageStats() {
         val reply = runCatching { request(ControlMsg.GetStorageStats) }.getOrNull() as? ControlMsg.StorageStatsMsg ?: return
-        storageStats = reply.stats
-        state = state?.copy(storageStats = reply.stats)
+        applyStorageStats(reply.stats)
+    }
+
+    private fun applyStorageStats(s: StorageStats) {
+        storageStats = s
+        state = state?.copy(storageStats = s)
+        // Where cloud backups live is the camera's to say; remembered for when it's offline.
+        if (s.cloudServer != paired.cloudServer) {
+            paired = paired.copy(cloudServer = s.cloudServer)
+            onChanged?.invoke(paired)
+        }
     }
 
     suspend fun refreshCloudUsage() {
@@ -703,20 +1373,74 @@ class CameraSession(
     // MARK: thumbnails
 
     /** Ask for pictures near these times (`urgent`: ahead of earlier wants,
-     *  e.g. under a finger). Wants are batched into one request; a newer
-     *  request replaces the camera's queue for us, so it repeats what is
-     *  still unanswered. */
+     *  e.g. under a finger). Prefers fast self-hosted cloud `.wbthm` packs
+     *  (6–10 thumbnails in one ~8 ms HTTP GET) when available, falling back to
+     *  the camera's WebRTC `thumbs` channel for live/local-only segments. */
     fun wantThumbs(times: List<Long>, tolerance: Long, urgent: Boolean = false) {
-        if (!thumbnailsReady) return
+        val local = ArrayList<Long>()
+        val cloudKeys = LinkedHashSet<String>()
+        val fastCloud = paired.cloudServer != null
+        for (t in times) {
+            val key = cloudSegments.firstOrNull { it.startMs <= t + tolerance && it.endMs + tolerance >= t }?.thmKey
+            if (fastCloud && key != null) {
+                if (key !in fetchedCloudThumbs && key !in inFlightCloudThumbs) cloudKeys.add(key)
+                continue
+            }
+            if (thumbnailsReady && hasLocalCoverage(t, tolerance)) {
+                local.add(t)
+                continue
+            }
+            when {
+                key != null -> if (key !in fetchedCloudThumbs && key !in inFlightCloudThumbs) cloudKeys.add(key)
+                thumbnailsReady -> local.add(t)
+            }
+        }
+        val batchLimit = if (urgent) 4 else 8
+        for (key in cloudKeys.take(batchLimit)) {
+            inFlightCloudThumbs.add(key)
+            scope.launch {
+                try {
+                    val entries = withContext(Dispatchers.IO) { runCatching { cloudClient?.fetchThumbnails(key) }.getOrNull() }
+                    if (!entries.isNullOrEmpty()) {
+                        fetchedCloudThumbs.add(key)
+                        for (e in entries) {
+                            val small = withContext(Dispatchers.Default) { ThumbStore.decodeTile(e.jpeg) } ?: continue
+                            thumbs.addCloud(e.wallMs, e.motion, e.jpeg, small)
+                        }
+                        bumpThumbs()
+                    }
+                } finally {
+                    inFlightCloudThumbs.remove(key)
+                }
+            }
+        }
+        if (!thumbnailsReady || local.isEmpty()) return
         val now = System.currentTimeMillis()
         thumbWants = thumbWants.filter { now - it.atMs <= 10_000 }
-        val new = times.filter { t -> !thumbs.isAnswered(t) && thumbWants.none { it.t == t } }
+        val new = local.filter { t -> !thumbs.isAnswered(t) && thumbWants.none { it.t == t } }
         if (new.isEmpty()) return
         val items = new.map { Want(it, tolerance, now) }
         thumbWants = if (urgent) items + thumbWants else thumbWants + items
+        if (urgent) {
+            val since = now - lastThumbFlushMs
+            if (since >= 80L) {
+                thumbFlush?.cancel()
+                thumbFlush = null
+                flushThumbs()
+                return
+            }
+            if (thumbFlush == null) {
+                thumbFlush = scope.launch {
+                    delay(80L - since)
+                    thumbFlush = null
+                    flushThumbs()
+                }
+            }
+            return
+        }
         if (thumbFlush != null) return
         thumbFlush = scope.launch {
-            delay(60)
+            delay(50)
             thumbFlush = null
             flushThumbs()
         }
@@ -725,6 +1449,7 @@ class CameraSession(
     private fun flushThumbs() {
         val p = peer ?: return
         if (!thumbnailsReady || thumbWants.isEmpty()) return
+        lastThumbFlushMs = System.currentTimeMillis()
         val batch = thumbWants.take(ThumbReply.MAX_TIMES)
         thumbReq = (thumbReq + 1) and 0xffff_ffffL
         val msg = ControlMsg.Thumbs(thumbReq, batch.map { it.t }, batch.maxOf { it.tolerance })
@@ -738,8 +1463,53 @@ class CameraSession(
         scope.launch {
             val small = r.jpeg?.let { withContext(Dispatchers.Default) { ThumbStore.decodeTile(it) } }
             thumbs.add(r, small, System.currentTimeMillis())
+            bumpThumbs()
+        }
+    }
+
+    /** Pictures come in bursts (up to 64 in a second): redraw at most every
+     *  50 ms, or at once under a scrubbing finger. */
+    private fun bumpThumbs() {
+        if (scrub != null) {
+            thumbBumpJob?.cancel()
+            thumbBumpJob = null
+            thumbsVersion++
+            return
+        }
+        if (thumbBumpJob != null) return
+        thumbBumpJob = scope.launch {
+            delay(50)
+            thumbBumpJob = null
             thumbsVersion++
         }
+    }
+
+    /** The newest picture of this camera on this phone: the last live frame
+     *  seen here or the newest recording thumbnail, and its time. */
+    val latestPicture: Pair<Bitmap, Long>?
+        get() {
+            @Suppress("UNUSED_VARIABLE") val v = thumbsVersion
+            val thumb = thumbs.newest?.let { it.small to it.wallMs }
+            val frame = lastFrame
+            return when {
+                frame != null && thumb != null -> if (frame.second >= thumb.second) frame else thumb
+                else -> frame ?: thumb
+            }
+        }
+
+    /** Ask for the camera's newest recording thumbnail (camera list). */
+    fun wantLatestThumb() {
+        val now = System.currentTimeMillis()
+        val times = mutableListOf(now)
+        // Not recording now: the end of the newest recording instead.
+        recordings?.spans?.maxOfOrNull { it.endMs }?.let { if (it + LATEST_TOLERANCE < now) times += it }
+        wantThumbs(times, LATEST_TOLERANCE, urgent = true)
+    }
+
+    /** Keep what the live view shows now, small, for the camera list. */
+    suspend fun keepLastFrame() {
+        val img = grabber.snapshot(maxWidth = 480) ?: return
+        lastFrame = img to System.currentTimeMillis()
     }
 
     // MARK: commands
@@ -769,6 +1539,26 @@ class CameraSession(
         refreshState()
     }
 
+    data class UpdateCheck(val current: String, val available: OtaRelease?, val upToDate: Boolean)
+
+    /** Owner only: ask the camera to look for a signed firmware update. */
+    suspend fun checkUpdate(): UpdateCheck {
+        val r = request(ControlMsg.CheckUpdate, 35_000) as? ControlMsg.UpdateInfo ?: throw CameraError.Camera("Unexpected reply from the camera.")
+        return UpdateCheck(r.current, r.available, r.upToDate)
+    }
+
+    /** Owner only (the caller asks for biometrics first): download, check,
+     *  flash and reboot into a signed release. Progress comes as `otaStatus`. */
+    suspend fun startUpdate(tag: String?) {
+        otaStatus = OtaStatus.Checking
+        try {
+            request(ControlMsg.StartUpdate(tag), 15_000)
+        } catch (e: Exception) {
+            if (otaStatus == OtaStatus.Checking) otaStatus = null
+            throw e
+        }
+    }
+
     /** Motion tracking: the camera turns to follow what moves. */
     fun setTracking(on: Boolean) {
         val before = state?.tracking
@@ -796,11 +1586,132 @@ class CameraSession(
         scope.launch { if (run(ControlMsg.Night(m)) != null) state = state?.copy(night = m) }
     }
 
+    private fun hasLocalCoverage(ms: Long, marginMs: Long = 5_000) =
+        localSpans.any { ms >= (it.startMs - marginMs).coerceAtLeast(0) && ms <= it.endMs + marginMs }
+
+    private fun hasCloudCoverage(ms: Long, marginMs: Long = 10_000) =
+        cloudSegments.any { ms >= (it.startMs - marginMs).coerceAtLeast(0) && ms <= it.endMs + marginMs }
+
+    /** The camera's card has `ms`. Smart retention leaves gaps in the middle of
+     *  older days, so never assume `ms >= localOldestMs` is on the card if we
+     *  don't see a matching local span (otherwise WebRTC jumps forward to the
+     *  next unrelated clip instead of playing this moment from cloud storage). */
+    private fun onCard(ms: Long): Boolean {
+        if (hasLocalCoverage(ms)) return true
+        if (hasCloudCoverage(ms)) return false
+        val oldest = storageStats?.localOldestMs ?: return false
+        return loadingHistory && ms >= oldest && (historyFrom == 0L || ms < historyFrom)
+    }
+
+    /** A tapped alert: open Recordings and play from 3 s before it, from the
+     *  camera when it is connected and has it (see [play]); while connecting,
+     *  from the cloud if it has it, rather than waiting. */
+    fun requestAlertPlayback(alertAtMs: Long) {
+        val target = if (alertAtMs > 3_000) alertAtMs - 3_000 else alertAtMs
+        DebugLog.info("alerts", "[$name] Alert playback at $target (controlReady=$controlReady)")
+        showRecordings = true
+        if (controlReady || hasCloudCoverage(target)) {
+            pendingAlertPlayMs = null
+            scope.launch {
+                play(target.toDouble())
+                refreshRecordings()
+            }
+            return
+        }
+        pendingAlertPlayMs = target
+        // Meanwhile the cloud's timeline: an older alert (or an offline
+        // camera) can start from there without waiting for the camera.
+        scope.launch {
+            refreshRecordings()
+            if (pendingAlertPlayMs == target && hasCloudCoverage(target)) {
+                pendingAlertPlayMs = null
+                play(target.toDouble())
+            }
+        }
+    }
+
+    /** Play from `atMs`. From the camera when it is connected and its card has
+     *  that moment: the open WebRTC connection streams it, starting in well
+     *  under a second. Otherwise from cloud storage, streamed from the nearest
+     *  keyframe (about a second over mobile data), which works with the camera
+     *  offline and keeps what the card has already overwritten. If the camera
+     *  turns it down after all (RAM spool, just evicted), the cloud. */
+    /** Testing cloud playback with the camera connected, on a debug build:
+     *  `adb shell run-as sh.whitebox.app touch files/prefer-cloud`. */
+    private fun preferCloud(): Boolean =
+        context.applicationInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE != 0 && File(context.filesDir, "prefer-cloud").exists()
+
     suspend fun play(atMs: Double) {
+        val seq = ++playSeq
         val start = maxOf(0.0, atMs).toLong()
-        val speed = playback?.speed ?: 1.0
-        if (run(ControlMsg.Play(start, speed)) != null) {
-            setMode(Mode.PLAYBACK, Playback(start.toDouble(), speed, false, System.currentTimeMillis()))
+        val speed = playback?.speed ?: playbackSpeed
+        val client = cloudClient
+        val inCloud = client != null && hasCloudCoverage(start)
+        // Prefer the user's fast self-hosted cloud server when it already has
+        // the clip (TCP-reliable 30 fps, RAM-cached seeks, zero camera CPU load),
+        // automatically falling back to camera WebRTC if cloud fails before start.
+        val preferFastCloud = paired.cloudServer != null || preferCloud()
+
+        if (inCloud && (preferFastCloud || !(controlReady && onCard(start)))) {
+            DebugLog.info("playback", "[$name] Playing from the cloud at $start (${speed}x)")
+            startCloudPlayback(client!!, start, speed, seq)
+            return
+        }
+        cloudFallbackMs = null
+        cloudPlayer.stop()
+        if (controlReady) {
+            playFromCamera(start, speed, seq, allowCloudFallback = true)
+            return
+        }
+        notice = Notice("No recording at that time.", true)
+    }
+
+    private fun startCloudPlayback(client: CloudClient, start: Long, speed: Double, seq: Int) {
+        cloudFallbackMs = start
+        cloudFallbackSeq = seq
+        peer?.setSoundOn(false)
+        // Pause hidden WebRTC live/playback media while watching from cloud so we
+        // don't burn bandwidth, camera CPU, or a second hardware decoder.
+        if (controlReady) {
+            if (supportsStandby == true && !peerStandby) {
+                peerStandby = true
+                scope.launch { runCatching { request(ControlMsg.Standby, 3_000) } }
+            } else if (mode == Mode.PLAYBACK && !isCloudPlayback) {
+                scope.launch { runCatching { request(ControlMsg.Live, 3_000) } }
+            }
+        }
+        setMode(Mode.PLAYBACK, Playback(start.toDouble(), speed, false, System.currentTimeMillis(), buffering = true))
+        cloudPlayer.start(client, cloudSegments, start, speed, muted = !audible)
+    }
+
+    private suspend fun playFromCamera(start: Long, speed: Double, seq: Int, allowCloudFallback: Boolean) {
+        DebugLog.info("playback", "[$name] Playing from the camera at $start (${speed}x)")
+        // Switch VideoView onto recVideo before sending Play so the first keyframe
+        // renders with zero recomposition delay as soon as it arrives.
+        setMode(Mode.PLAYBACK, Playback(start.toDouble(), speed, false, System.currentTimeMillis(), buffering = true))
+        try {
+            request(ControlMsg.Play(start, speed))
+            if (seq != playSeq) return
+            peerStandby = false
+            peer?.setSoundOn(audible)
+            playback = Playback(start.toDouble(), speed, false, System.currentTimeMillis(), buffering = false)
+        } catch (e: Exception) {
+            if (e is kotlinx.coroutines.CancellationException && e !is TimeoutCancellationException) throw e
+            if (seq != playSeq) return
+            DebugLog.warn("playback", "[$name] Camera play failed (${e.message}); checking the cloud")
+            val client = cloudClient
+            if (allowCloudFallback && client != null) {
+                // Just uploaded from the camera's RAM spool? Look once more.
+                refreshRecordings()
+                if (seq != playSeq) return
+                if (hasCloudCoverage(start)) {
+                    startCloudPlayback(client, start, speed, seq)
+                    return
+                }
+            }
+            setMode(Mode.LIVE)
+            resumeLiveIfStandby()
+            notice = Notice(e.message ?: "Couldn't play that.", true)
         }
     }
 
@@ -810,6 +1721,10 @@ class CameraSession(
 
     fun togglePause() {
         val p = playback ?: return
+        if (isCloudPlayback) {
+            cloudPlayer.pause(!p.paused)
+            return
+        }
         scope.launch {
             if (run(if (p.paused) ControlMsg.Resume else ControlMsg.Pause) != null) {
                 val now = playback ?: return@launch
@@ -820,6 +1735,12 @@ class CameraSession(
     }
 
     fun setSpeed(speed: Double) {
+        playbackSpeed = speed
+        if (mode != Mode.PLAYBACK) return
+        if (isCloudPlayback) {
+            cloudPlayer.changeSpeed(speed)
+            return
+        }
         scope.launch {
             if (run(ControlMsg.SetSpeed(speed)) != null) {
                 val now = playback ?: return@launch
@@ -830,9 +1751,22 @@ class CameraSession(
     }
 
     fun goLive() {
+        val seq = ++playSeq
+        cloudFallbackMs = null
+        if (isCloudPlayback) {
+            cloudPlayer.stop()
+            setMode(Mode.LIVE)
+            resumeLiveIfStandby()
+            return
+        }
+        cloudPlayer.stop()
         scope.launch {
             runCatching { request(ControlMsg.Live) }
-            setMode(Mode.LIVE)
+            if (seq == playSeq) {
+                peerStandby = false
+                setMode(Mode.LIVE)
+                peer?.setSoundOn(audible)
+            }
         }
     }
 
@@ -868,7 +1802,7 @@ class CameraSession(
     }
 
     /** A still from the shown stream, decoded on this phone. */
-    suspend fun snapshot(): Bitmap? = withContext(Dispatchers.Default) { grabber.snapshot() }
+    suspend fun snapshot(): Bitmap? = if (isCloudPlayback) cloudPlayer.snapshot() else grabber.snapshot()
 
     // MARK: devices
 
@@ -902,6 +1836,53 @@ class CameraSession(
     suspend fun revoke(deviceId: String) {
         request(ControlMsg.RevokeDevice(deviceId))
     }
+
+    // MARK: name and leaving
+
+    /** Owner only: rename the camera for every device. */
+    suspend fun rename(name: String) {
+        val n = CameraName.check(name).getOrElse { throw CameraError.Camera(it.message ?: "Use 1 to ${CameraName.MAX} characters.") }
+        request(ControlMsg.SetName(n))
+        applyName(n)
+    }
+
+    /** Rename once connected (right after setup the stream isn't up yet). */
+    fun renameWhenConnected(name: String) {
+        val n = CameraName.check(name).getOrNull() ?: return
+        if (n == paired.camera.name) return
+        pendingName = n
+        applyName(n)
+        if (controlReady) scope.launch { sendPendingName() }
+    }
+
+    private suspend fun sendPendingName() {
+        val n = pendingName ?: return
+        if (!isOwner) {
+            pendingName = null
+            return
+        }
+        if (runCatching { request(ControlMsg.SetName(n)) }.isSuccess) pendingName = null
+    }
+
+    /** Take this phone off the camera (the camera stops trusting it). */
+    suspend fun leave() {
+        request(ControlMsg.RevokeDevice(keys.id))
+    }
+
+    private fun applyName(n: String) {
+        if (n == paired.camera.name) return
+        paired = paired.copy(camera = paired.camera.copy(name = n))
+        onChanged?.invoke(paired)
+    }
+
+    private companion object {
+        const val DAY_MS = 86_400_000L
+
+        /** The camera's limit (MAX_THUMB_TOLERANCE_MS). */
+        const val LATEST_TOLERANCE = 10 * 60 * 1000L
+
+        fun ptzKey(id: String) = "cameraHasPtz.$id"
+    }
 }
 
 /** TURN credentials last 24 h; reuse them for 12. */
@@ -931,10 +1912,16 @@ class ThumbStore {
 
     fun isAnswered(t: Long) = t in answered
 
+    val newest: Thumb? get() = sorted.lastOrNull()
+
     /** A reply arrived (its picture, if any, decoded already). A "none" for a
      *  time in the last two minutes isn't remembered: a picture may still come. */
     fun add(reply: ThumbReply, small: Bitmap?, nowMs: Long) {
-        if (reply.jpeg != null || reply.askedMs + 120_000 < nowMs) answered.add(reply.askedMs)
+        if (reply.jpeg != null || reply.askedMs + 120_000 < nowMs) {
+            // Bounded, so a long session doesn't grow it forever.
+            if (answered.size >= 2_000) answered.clear()
+            answered.add(reply.askedMs)
+        }
         val jpeg = reply.jpeg ?: return
         if (small == null) return
         val i = index(reply.wallMs)
@@ -958,24 +1945,55 @@ class ThumbStore {
         return lo
     }
 
+    /** A picture decrypted from cloud storage (`.wbthm`). */
+    fun addCloud(wallMs: Long, motion: Boolean, jpeg: ByteArray, small: Bitmap) {
+        val i = index(wallMs)
+        if (i < sorted.size && sorted[i].wallMs == wallMs) return
+        sorted.add(i, Thumb(wallMs, motion, jpeg, small))
+        while (sorted.size > CAPACITY) {
+            val far = kotlin.math.abs(sorted.first().wallMs - wallMs) > kotlin.math.abs(sorted.last().wallMs - wallMs)
+            sorted.removeAt(if (far) 0 else sorted.size - 1)
+        }
+    }
+
+    /** The picture for a motion event: the one taken as motion started
+     *  (flagged `motion`) if near `t`, else the nearest. */
+    fun eventShot(t: Long, within: Long): Thumb? {
+        var i = index((t - within).coerceAtLeast(0))
+        var best: Thumb? = null
+        while (i < sorted.size && sorted[i].wallMs <= t + within) {
+            val th = sorted[i]
+            if (th.motion && (best == null || kotlin.math.abs(th.wallMs - t) < kotlin.math.abs(best.wallMs - t))) best = th
+            i++
+        }
+        return best ?: nearest(t, within)
+    }
+
     fun nearest(t: Long, within: Long): Thumb? {
         val i = index(t)
         val best = listOf(i - 1, i).filter { it in sorted.indices }.map { sorted[it] }.minByOrNull { kotlin.math.abs(it.wallMs - t) } ?: return null
         return if (kotlin.math.abs(best.wallMs - t) <= within) best else null
     }
 
-    /** The full picture (640x360), decoded on demand; a few are kept. */
+    /** The full picture (640x360) if it is decoded already. */
+    @Synchronized
+    fun cachedFull(wallMs: Long): Bitmap? = large.firstOrNull { it.first == wallMs }?.second
+
+    /** Decode the full picture (off the main thread); a few are kept. */
     fun full(th: Thumb): Bitmap? {
-        large.firstOrNull { it.first == th.wallMs }?.let { return it.second }
+        cachedFull(th.wallMs)?.let { return it }
         val img = BitmapFactory.decodeByteArray(th.jpeg, 0, th.jpeg.size) ?: return null
-        large.addLast(th.wallMs to img)
-        if (large.size > 4) large.removeFirst()
+        synchronized(this) {
+            large.removeAll { it.first == th.wallMs }
+            large.addLast(th.wallMs to img)
+            if (large.size > 6) large.removeFirst()
+        }
         return img
     }
 
     companion object {
         /** At most this many (~25 KB of JPEG plus a small tile each). */
-        const val CAPACITY = 300
+        const val CAPACITY = 800
 
         /** A picture as a filmstrip tile (call off the main thread). */
         fun decodeTile(jpeg: ByteArray): Bitmap? {

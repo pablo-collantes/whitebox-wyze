@@ -301,6 +301,10 @@ pub enum SealedMsg {
     /// To owners: someone asks to join.
     JoinRequest { request: PendingJoin },
     Event { event: CameraEvent },
+    /// A motion alert for a device with no push service
+    /// ([`NotifySettings::direct`]): the note a push would carry, sealed to
+    /// the device instead, over the hub socket it keeps open.
+    Alert { note: PushNote },
     /// This device was removed from the camera.
     Revoked,
 
@@ -393,6 +397,11 @@ pub struct NotifySettings {
     /// from older apps): alert on any motion.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub classes: Vec<DetectClass>,
+    /// No push service (Android): with no `token`, alerts come as
+    /// [`SealedMsg::Alert`] over the hub socket the phone keeps open. Absent
+    /// from older apps: off.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub direct: bool,
 }
 
 fn yes() -> bool {
@@ -918,6 +927,10 @@ pub struct StorageStats {
     pub cloud_uploading: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cloud_last_error: Option<String>,
+    /// Where the cloud backup lives when it isn't the relay (self-hosted
+    /// storage, `WB_CLOUD_SERVER`): apps read cloud history from this server.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cloud_server: Option<String>,
 }
 
 /// A verified GitHub Release ready for the camera to install.
@@ -1137,6 +1150,27 @@ mod tests {
     fn ping_text_is_canonical() {
         assert_eq!(HubFrame::new(HubMsg::Ping).encode(), PING_TEXT);
         assert_eq!(HubFrame::new(HubMsg::Pong).encode(), PONG_TEXT);
+    }
+
+    /// Direct alerts (Android): not golden fixtures, since the iPhone app
+    /// never sends `direct` nor gets `alert`. Kotlin checks the same JSON.
+    #[test]
+    fn direct_alerts() {
+        let text = r#"{"type":"alert","note":{"camera":"K8n2pQ7rT1vW3xY5zA6bCd","name":"Front door","kind":"motion","at_ms":1764547200000,"img":{"id":"AAECAwQFBgcICQoLDA0ODw","key":"AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE"},"labels":["person"]}}"#;
+        let msg: SealedMsg = serde_json::from_str(text).unwrap();
+        let SealedMsg::Alert { note } = &msg else { panic!("{msg:?}") };
+        assert_eq!((note.kind, note.at_ms, note.img.as_ref().unwrap().id.as_str()), (PushKind::Motion, 1764547200000, "AAECAwQFBgcICQoLDA0ODw"));
+        assert_eq!(note.labels, [DetectClass::Person]);
+        assert_eq!(serde_json::to_string(&msg).unwrap(), text);
+
+        let s = r#"{"token":"","env":"production","key":"AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE","mode":"always","images":true,"classes":["person"]"#;
+        let direct: NotifySettings = serde_json::from_str(&format!(r#"{s},"direct":true}}"#)).unwrap();
+        assert!(direct.direct);
+        assert_eq!(serde_json::to_string(&direct).unwrap(), format!(r#"{s},"direct":true}}"#));
+        // Off is left out, so older peers' settings round-trip unchanged.
+        let push = NotifySettings { direct: false, ..direct };
+        assert_eq!(serde_json::to_string(&push).unwrap(), format!("{s}}}"));
+        assert!(!serde_json::from_str::<NotifySettings>(&format!("{s}}}")).unwrap().direct);
     }
 
     #[test]

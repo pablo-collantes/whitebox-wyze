@@ -166,28 +166,68 @@ export class CloudStorageStore {
 		return { deleted, used_bytes: this.getUsedBytes(camera), quota_bytes: this.getQuotaBytes(camera) };
 	}
 
-	/** List tracked cloud objects for `camera`, optionally filtered by key prefix. */
-	listObjects(camera: string, prefix = "", limit = 2000): CloudListResponse {
+	/** List tracked cloud objects for `camera`, optionally filtered by key prefix and cursor. */
+	listObjects(
+		camera: string,
+		prefix = "",
+		limit = 2000,
+		afterMs?: number,
+		afterKey?: string,
+	): CloudListResponse {
 		const sql = this.ensureSchema();
 		const cap = Math.max(1, Math.min(limit, 5000));
-		const rows = prefix
-			? sql
-					.exec<CloudObjectRow>(
-						`SELECT obj_key, bytes, kind, epoch, start_ms, end_ms, updated_ms
-						 FROM cloud_objects WHERE camera = ? AND obj_key LIKE ? ORDER BY start_ms ASC, obj_key ASC LIMIT ?`,
-						camera,
-						`${prefix.replace(/[%_]/g, "")}%`,
-						cap,
-					)
-					.toArray()
-			: sql
-					.exec<CloudObjectRow>(
-						`SELECT obj_key, bytes, kind, epoch, start_ms, end_ms, updated_ms
-						 FROM cloud_objects WHERE camera = ? ORDER BY start_ms ASC, obj_key ASC LIMIT ?`,
-						camera,
-						cap,
-					)
-					.toArray();
+		const hasCursor = afterMs !== undefined && Number.isFinite(afterMs) && afterKey !== undefined && afterKey.length > 0;
+		const cleanPrefix = prefix ? `${prefix.replace(/[%_]/g, "")}%` : "";
+		let rows: CloudObjectRow[];
+		if (prefix && hasCursor) {
+			rows = sql
+				.exec<CloudObjectRow>(
+					`SELECT obj_key, bytes, kind, epoch, start_ms, end_ms, updated_ms
+					 FROM cloud_objects
+					 WHERE camera = ? AND obj_key LIKE ? AND (start_ms > ? OR (start_ms = ? AND obj_key > ?))
+					 ORDER BY start_ms ASC, obj_key ASC LIMIT ?`,
+					camera,
+					cleanPrefix,
+					afterMs,
+					afterMs,
+					afterKey,
+					cap,
+				)
+				.toArray();
+		} else if (prefix) {
+			rows = sql
+				.exec<CloudObjectRow>(
+					`SELECT obj_key, bytes, kind, epoch, start_ms, end_ms, updated_ms
+					 FROM cloud_objects WHERE camera = ? AND obj_key LIKE ? ORDER BY start_ms ASC, obj_key ASC LIMIT ?`,
+					camera,
+					cleanPrefix,
+					cap,
+				)
+				.toArray();
+		} else if (hasCursor) {
+			rows = sql
+				.exec<CloudObjectRow>(
+					`SELECT obj_key, bytes, kind, epoch, start_ms, end_ms, updated_ms
+					 FROM cloud_objects
+					 WHERE camera = ? AND (start_ms > ? OR (start_ms = ? AND obj_key > ?))
+					 ORDER BY start_ms ASC, obj_key ASC LIMIT ?`,
+					camera,
+					afterMs,
+					afterMs,
+					afterKey,
+					cap,
+				)
+				.toArray();
+		} else {
+			rows = sql
+				.exec<CloudObjectRow>(
+					`SELECT obj_key, bytes, kind, epoch, start_ms, end_ms, updated_ms
+					 FROM cloud_objects WHERE camera = ? ORDER BY start_ms ASC, obj_key ASC LIMIT ?`,
+					camera,
+					cap,
+				)
+				.toArray();
+		}
 
 		const objects: CloudObjectInfo[] = rows.map((row) => ({
 			key: row.obj_key,

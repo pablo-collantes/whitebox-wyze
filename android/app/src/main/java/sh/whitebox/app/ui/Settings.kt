@@ -21,7 +21,6 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -80,7 +79,6 @@ import sh.whitebox.app.alerts.Alerts
 import sh.whitebox.app.alerts.Notifications
 import sh.whitebox.app.model.CameraSession
 import sh.whitebox.app.model.Prefs
-import sh.whitebox.app.store.PairedCamera
 import sh.whitebox.kit.CloudMode
 import sh.whitebox.kit.DevMode
 import sh.whitebox.kit.DeviceRole
@@ -97,7 +95,7 @@ fun SettingsSheet(app: WhiteboxApp, onDismiss: () -> Unit) {
     val lock = app.lock
     val alerts = app.alerts
     val context = LocalContext.current
-    var forgetting by remember { mutableStateOf<PairedCamera?>(null) }
+    val actions = remember { CameraActions() }
     var tagging by remember { mutableStateOf(model.prefs.getBoolean(Prefs.MOTION_TAGGING, true)) }
     val ask = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
         alerts.refreshPermission()
@@ -107,8 +105,9 @@ fun SettingsSheet(app: WhiteboxApp, onDismiss: () -> Unit) {
         focusedContainerColor = Color.Transparent, unfocusedContainerColor = Color.Transparent,
         focusedIndicatorColor = Color.Transparent, unfocusedIndicatorColor = Color.Transparent,
     )
+    var showFeedback by remember { mutableStateOf(false) }
     Sheet("Settings", onDismiss) { pad ->
-        Column(Modifier.padding(pad).verticalScroll(rememberScrollState()).navigationBarsPadding()) {
+        Column(Modifier.padding(pad).verticalScroll(rememberScrollState())) {
             Section("This phone") {
                 Row(Modifier.fillMaxWidth().padding(start = 16.dp), verticalAlignment = Alignment.CenterVertically) {
                     Text("Name")
@@ -125,9 +124,9 @@ fun SettingsSheet(app: WhiteboxApp, onDismiss: () -> Unit) {
                 }
             }
             Section(footer = "Ask for your fingerprint, face or screen lock when Whitebox opens.") {
-                SwitchRow("Require Unlock", lock.enabled, lock::enable)
+                SwitchRow("Require Unlock", lock.enabled, onChange = lock::enable)
             }
-            Section(footer = "Draw a box around anything moving in the live picture. Motion tracking, which turns the camera to follow, is on each camera's menu.") {
+            Section(footer = "Draw a box around anything moving in the live picture, named if the camera recognises it. Motion tracking, which turns the camera to follow, is in each camera's settings.") {
                 SwitchRow("Motion Tagging", tagging) {
                     tagging = it
                     model.prefs.edit { putBoolean(Prefs.MOTION_TAGGING, it) }
@@ -141,15 +140,18 @@ fun SettingsSheet(app: WhiteboxApp, onDismiss: () -> Unit) {
                     else -> context.startActivity(Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).putExtra(Settings.EXTRA_APP_PACKAGE, context.packageName))
                 }
             }
-            Section("Cameras") {
+            Section("Cameras", "Tap a camera to rename or remove it.") {
                 model.cameras.forEachIndexed { i, c ->
                     if (i > 0) HorizontalDivider(color = Fill)
-                    Row(Modifier.fillMaxWidth().padding(start = 16.dp, end = 4.dp), verticalAlignment = Alignment.CenterVertically) {
-                        Text(c.camera.name, modifier = Modifier.weight(1f))
-                        Text(if (c.role == DeviceRole.OWNER) "Owner" else "Member", color = Secondary)
-                        IconButton(onClick = { forgetting = c }) { Icon(Icons.Outlined.Delete, "Forget ${c.camera.name}", tint = Secondary) }
+                    var open by remember { mutableStateOf(false) }
+                    Box {
+                        Row2(c.camera.name, if (c.role == DeviceRole.OWNER) "Owner" else "Member", Modifier.clickable { open = true })
+                        CameraMenu(c, actions, open) { open = false }
                     }
                 }
+            }
+            Section("Support & Diagnostics") {
+                Row2("Send Feedback & Debug Logs", modifier = Modifier.clickable { showFeedback = true })
             }
             Section("Privacy") {
                 Bullet(Icons.Outlined.VerifiedUser, "Only phones you approve can watch, play recordings or control a camera.")
@@ -158,20 +160,8 @@ fun SettingsSheet(app: WhiteboxApp, onDismiss: () -> Unit) {
             }
         }
     }
-    forgetting?.let { c ->
-        AlertDialog(
-            onDismissRequest = { forgetting = null },
-            title = { Text("Forget ${c.camera.name}?") },
-            text = { Text("This only removes it from this phone. To stop this phone from connecting, remove it in the camera's Devices.") },
-            confirmButton = {
-                TextButton(onClick = {
-                    forgetting = null
-                    model.forget(c.id)
-                }) { Text("Forget Camera", color = Red) }
-            },
-            dismissButton = { TextButton(onClick = { forgetting = null }) { Text("Cancel") } },
-        )
-    }
+    CameraManagement(app, actions)
+    if (showFeedback) FeedbackSheet(app) { showFeedback = false }
 }
 
 @Composable
@@ -195,8 +185,10 @@ private fun AlertsSection(app: WhiteboxApp, turnOn: () -> Unit) {
     Section(
         "Motion Alerts",
         "Whitebox stays connected to your cameras while alerts are on, so alerts come straight from each camera, sealed: " +
-            "no Google or Apple push service is involved. Android shows a notification for that connection; hide it and alerts keep working. " +
-            "Alert pictures and \"quiet at home\" are iPhone-only for now.",
+            "no Google or Apple push service is involved. Their pictures are sealed too: the relay can't open them. " +
+            "Android shows a notification for that connection; hide it and alerts keep working. " +
+            "Whether pictures show on the lock screen follows Android's lock screen notification setting. " +
+            "\"Quiet at home\" is iPhone-only for now.",
     ) {
         SwitchRow("Motion Alerts", alerts.enabled && alerts.permission) { if (it) turnOn() else alerts.enable(false) }
         if (alerts.enabled && alerts.permission) {
@@ -211,6 +203,8 @@ private fun AlertsSection(app: WhiteboxApp, turnOn: () -> Unit) {
                     }
                 }
             }
+            HorizontalDivider(color = Fill)
+            SwitchRow("Include a Picture", alerts.images) { alerts.images = it }
             if (alerts.connectionShown) {
                 HorizontalDivider(color = Fill)
                 Row2("Connection notification", "Hide", Modifier.clickable {
@@ -393,6 +387,8 @@ private fun formatBytes(bytes: Long): String {
 fun StorageSettingsSheet(session: CameraSession, onDismiss: () -> Unit) {
     val scope = rememberCoroutineScope()
     val stats = session.storageStats ?: session.state?.storageStats
+    // Backups on the camera's own storage server (WB_CLOUD_SERVER) rather than the relay's R2.
+    val ownServer = session.paired.cloudServer?.let { runCatching { java.net.URI(it).host }.getOrNull() ?: it }
     val usage = session.cloudUsage
     val camCloud = usage?.cameras?.firstOrNull { it.camera == session.paired.camera.hubId || it.camera == session.id }
     var draft by remember { mutableStateOf(session.state?.storage ?: StorageConfig()) }
@@ -416,32 +412,46 @@ fun StorageSettingsSheet(session: CameraSession, onDismiss: () -> Unit) {
 
     val canEdit = session.isOwner && session.controlReady && !saving
     val hotChoices = listOf(2, 6, 12, 24, 48)
-    val capChoicesMb = listOf(2_048L to "2 GB", 5_120L to "5 GB", 10_240L to "10 GB", 25_600L to "25 GB", 51_200L to "50 GB", 102_400L to "100 GB")
+    val capChoicesMb = listOf(2_048L to "2 GB", 5_120L to "5 GB", 10_240L to "10 GB", 25_600L to "25 GB", 51_200L to "50 GB", 102_400L to "100 GB", 256_000L to "250 GB")
     val dayChoices = listOf(7 to "7 days", 14 to "14 days", 30 to "30 days", 60 to "60 days", 90 to "90 days", 0 to "Unlimited")
 
     Sheet("Storage & Cloud", onDismiss) { pad ->
-        Column(Modifier.padding(pad).verticalScroll(rememberScrollState()).navigationBarsPadding()) {
+        Column(Modifier.padding(pad).verticalScroll(rememberScrollState())) {
             Section(
                 "Local SD Card",
                 "Smart optimization keeps recent footage continuous for the hot window, then deletes older idle clips first while keeping person, pet, vehicle and strong motion clips.",
             ) {
-                if (stats != null) {
-                    val denom = if (stats.localBudgetBytes == Long.MAX_VALUE || stats.localBudgetBytes <= 0L) {
-                        maxOf(stats.localUsedBytes + (stats.localFreeBytes ?: 0L), 1L)
-                    } else stats.localBudgetBytes
-                    UsageRow("SD Card Used", stats.localUsedBytes, denom, "${stats.localSegments} segments")
-                    HorizontalDivider(color = Fill)
-                    Row2("Objects (Person/Pet/Vehicle)", formatBytes(stats.localObjectBytes))
-                    HorizontalDivider(color = Fill)
-                    Row2("Motion", formatBytes(stats.localMotionBytes))
-                    HorizontalDivider(color = Fill)
-                    Row2("Continuous Idle", formatBytes(stats.localIdleBytes))
-                    stats.localFreeBytes?.let { free ->
+                when {
+                    stats != null && stats.localUsingSpool -> UsageRow(
+                        "RAM Spool (No SD Card)", stats.localUsedBytes, maxOf(stats.localBudgetBytes, 12L * 1024 * 1024),
+                        "${stats.localSegments} staged segment${if (stats.localSegments == 1) "" else "s"} · deleted once uploaded",
+                    )
+                    stats?.localFreeBytes != null -> {
+                        val free: Long = stats.localFreeBytes!!
+                        val budget = if (stats.localBudgetBytes == Long.MAX_VALUE) stats.localUsedBytes + free else stats.localBudgetBytes
+                        UsageRow("SD Card Used", stats.localUsedBytes, maxOf(budget, 1L), "${stats.localSegments} segment${if (stats.localSegments == 1) "" else "s"}")
+                        if (stats.localUsedBytes > 0) {
+                            HorizontalDivider(color = Fill)
+                            Row2("Objects (Person/Pet/Vehicle)", formatBytes(stats.localObjectBytes))
+                            HorizontalDivider(color = Fill)
+                            Row2("Motion", formatBytes(stats.localMotionBytes))
+                            HorizontalDivider(color = Fill)
+                            Row2("Continuous Idle", formatBytes(stats.localIdleBytes))
+                        }
                         HorizontalDivider(color = Fill)
-                        Row2("Free Space", formatBytes(free))
+                        Row2("Card Free Space", formatBytes(free))
                     }
-                    HorizontalDivider(color = Fill)
+                    stats != null -> Column(Modifier.padding(horizontal = 16.dp, vertical = 10.dp)) {
+                        Text("No SD Card Inserted", color = Secondary)
+                        Text("Insert an SD card for local storage, or turn on Cloud Backup below to record to the camera's RAM spool.", color = Secondary, fontSize = 12.sp)
+                    }
+                    session.controlReady -> Column(Modifier.padding(horizontal = 16.dp, vertical = 10.dp)) {
+                        Text("Firmware Update Required", color = Motion)
+                        Text("Update this camera under Software Update (v0.3.0 or later) to see its storage and turn on Cloud Backup.", color = Secondary, fontSize = 12.sp)
+                    }
+                    else -> Text("Connect to the camera to see its storage.", color = Secondary, modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp))
                 }
+                HorizontalDivider(color = Fill)
                 SwitchRow("Smart Local Optimization", draft.smartRetention) { if (canEdit) apply(draft.copy(smartRetention = it)) }
                 if (draft.smartRetention) {
                     HorizontalDivider(color = Fill)
@@ -458,9 +468,13 @@ fun StorageSettingsSheet(session: CameraSession, onDismiss: () -> Unit) {
             }
 
             Section(
-                "Cloud Storage (E2E Encrypted R2)",
+                if (ownServer != null) "Cloud Storage (E2E Encrypted, Your Server)" else "Cloud Storage (E2E Encrypted R2)",
                 "Footage and manifests are encrypted on the camera with rotating epoch keys wrapped via HPKE for paired devices. 24/7 Continuous uploads important events first.",
             ) {
+                if (ownServer != null) {
+                    Row2("Stored On", ownServer)
+                    HorizontalDivider(color = Fill)
+                }
                 val camUsed = camCloud?.usedBytes ?: stats?.cloudUsedBytes ?: 0L
                 val camQuota = camCloud?.quotaBytes ?: stats?.cloudQuotaBytes ?: (draft.cloudMaxMb * 1024L * 1024L)
                 val camSegs = camCloud?.segmentCount ?: (stats?.cloudSegments?.toLong() ?: 0L)
@@ -485,7 +499,7 @@ fun StorageSettingsSheet(session: CameraSession, onDismiss: () -> Unit) {
                     Text(err, color = Red, fontSize = 12.sp, modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp))
                 }
                 HorizontalDivider(color = Fill)
-                SwitchRow("Cloud Backup (R2)", draft.cloudEnabled) { if (canEdit) apply(draft.copy(cloudEnabled = it)) }
+                SwitchRow(if (ownServer != null) "Cloud Backup" else "Cloud Backup (R2)", draft.cloudEnabled) { if (canEdit) apply(draft.copy(cloudEnabled = it)) }
                 if (draft.cloudEnabled) {
                     HorizontalDivider(color = Fill)
                     var modeMenu by remember { mutableStateOf(false) }

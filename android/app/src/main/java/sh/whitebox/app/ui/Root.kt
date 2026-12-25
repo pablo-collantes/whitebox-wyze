@@ -14,6 +14,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.outlined.Key
@@ -39,7 +40,10 @@ fun Root(app: WhiteboxApp) {
     val model = app.model
     val lock = app.lock
     val activity = LocalActivity.current
-    Box(Modifier.fillMaxSize().background(Color.Black)) {
+    // Nothing under the navigation buttons, on any screen: the padding consumes
+    // the inset, so screens below don't add it again. Full-screen video hides the
+    // bars, which takes the inset to zero.
+    Box(Modifier.fillMaxSize().background(Color.Black).windowInsetsPadding(NavArea)) {
         val error = model.keyError
         val shown = model.path.lastOrNull()?.let { model.session(it) }
         when {

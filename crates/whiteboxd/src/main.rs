@@ -41,6 +41,9 @@ use wb_proto::NightMode;
 
 struct Settings {
     server: String,
+    /// Self-hosted cloud backup (`WB_CLOUD_SERVER`) instead of the relay's R2,
+    /// and the address apps reach it at (`WB_CLOUD_APP_SERVER`, default the same).
+    cloud_server: Option<(String, String)>,
     name: String,
     identity: PathBuf,
     devices: PathBuf,
@@ -156,8 +159,13 @@ impl Settings {
             None
         };
         let rec_max_bytes = rec.as_ref().map_or(0, |r| r.max_bytes);
+        let cloud_server = env("WB_CLOUD_SERVER").map(|s| {
+            let app = env("WB_CLOUD_APP_SERVER").unwrap_or_else(|| s.clone());
+            (s, app)
+        });
         Ok(Self {
             server,
+            cloud_server,
             name: env("WB_NAME").unwrap_or_else(|| "Camera".into()),
             identity: env("WB_IDENTITY").unwrap_or_else(|| "/etc/whitebox/identity.json".into()).into(),
             devices: env("WB_DEVICES").unwrap_or_else(|| "/etc/whitebox/devices.json".into()).into(),
@@ -281,8 +289,12 @@ fn run(s: Settings) -> Result<(), Box<dyn std::error::Error>> {
     let spool_info = rec_cfg.as_ref().and_then(|c| c.spool.as_ref()).map(|sp| (sp.dir.clone(), sp.max_bytes));
     let cloud = match (s.options.rec_dir.as_ref(), s.rec_keyring.as_ref()) {
         (Some(dir), Some((kr, kr_path))) => {
+            if let Some((cam, app)) = &s.cloud_server {
+                log::info!("cloud: backups go to {cam} (apps read them from {app}), not the relay");
+            }
             let (sync, seg_tx) = cloud::CloudSync::spawn(
                 s.server.clone(),
+                s.cloud_server.clone(),
                 s.token.clone(),
                 dir.clone(),
                 spool_info,

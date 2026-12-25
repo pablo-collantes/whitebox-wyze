@@ -6,7 +6,11 @@ package sh.whitebox.app.model
 
 import android.content.Context
 import android.content.SharedPreferences
+import android.net.ConnectivityManager
+import android.net.Network
 import android.os.Build
+import android.os.Handler
+import android.os.Looper
 import android.provider.Settings
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -65,6 +69,35 @@ class AppModel(private val context: Context, val prefs: SharedPreferences, files
         alerts.onSettingsChanged = { sessions.values.forEach { it.sendNotify() } }
         // One camera: open straight into its live view.
         if (cameras.size == 1) path = listOf(cameras[0].id)
+        startNetworkMonitor()
+    }
+
+    private var network: Network? = null
+    private var networkLost = false
+
+    /** Wi-Fi to mobile data (or back), or online again after none: hub
+     *  sockets on the old network reconnect now instead of after a 45 s
+     *  silence or a backoff. Alerts keep hubs in the background too. */
+    private fun startNetworkMonitor() {
+        val cm = context.getSystemService(ConnectivityManager::class.java) ?: return
+        val main = Handler(Looper.getMainLooper())
+        cm.registerDefaultNetworkCallback(object : ConnectivityManager.NetworkCallback() {
+            override fun onAvailable(n: Network) {
+                main.post {
+                    val changed = (network != null && network != n) || networkLost
+                    network = n
+                    networkLost = false
+                    if (changed) {
+                        DebugLog.info("app", "Network changed")
+                        sessions.values.forEach { it.networkChanged() }
+                    }
+                }
+            }
+
+            override fun onLost(n: Network) {
+                main.post { if (network == n) networkLost = true }
+            }
+        })
     }
 
     fun updateDeviceName(name: String) {
@@ -93,6 +126,7 @@ class AppModel(private val context: Context, val prefs: SharedPreferences, files
             }
             val s = runCatching { CameraSession(c, k, context) }.getOrNull() ?: continue
             s.onRevoked = { forget(c.id, removed = true) }
+            s.onChanged = { changed(it) }
             s.notifySettings = { alerts.settings(c.id) }
             s.onAlert = { alerts.onCameraMessage(s, it) }
             next[c.id] = s
@@ -111,15 +145,47 @@ class AppModel(private val context: Context, val prefs: SharedPreferences, files
         path = listOf(camera.id)
     }
 
+    /** The camera's name or cloud storage server changed: keep it. The
+     *  session has it already, so it stays connected (`rebuildSessions`
+     *  compares the whole camera). */
+    private fun changed(p: PairedCamera) {
+        val i = cameras.indexOfFirst { it.id == p.id }
+        if (i < 0 || cameras[i] == p) return
+        cameras = cameras.toMutableList().also { it[i] = p }
+        store.save(cameras)
+    }
+
+    /** Cameras being removed from here: their "you were removed" is expected. */
+    private val leaving = HashSet<String>()
+
+    /** Remove a camera: take this phone off it (the camera stops trusting
+     *  it), then forget it here. Throws if the camera couldn't be told (it is
+     *  offline, or refused); `forget` then removes it from this phone only. */
+    suspend fun remove(id: String) {
+        leaving += id
+        try {
+            try {
+                sessions[id]?.leave()
+            } catch (e: Exception) {
+                // The camera's "removed" can beat its reply and close the stream.
+                if (cameras.any { it.id == id }) throw e
+            }
+            forget(id)
+        } finally {
+            leaving -= id
+        }
+    }
+
     /** Forget a camera on this phone (after it removed us, or by choice). */
     fun forget(id: String, removed: Boolean = false) {
-        val name = cameras.firstOrNull { it.id == id }?.camera?.name ?: "the camera"
+        // Already gone (e.g. its "you were removed" after we removed it).
+        val name = cameras.firstOrNull { it.id == id }?.camera?.name ?: return
         cameras = cameras.filter { it.id != id }
         store.save(cameras)
         path = path.filter { it != id }
         rebuildSessions()
         alerts.updateTargets(cameras)
-        if (removed) removedNotice = "This phone was removed from $name."
+        if (removed && id !in leaving) removedNotice = "This phone was removed from $name."
     }
 
     fun open(link: String) {

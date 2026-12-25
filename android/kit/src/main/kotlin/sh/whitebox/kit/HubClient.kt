@@ -20,6 +20,7 @@ import kotlinx.coroutines.flow.receiveAsFlow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.jsonArray
@@ -93,6 +94,12 @@ class HubClient(
     @Volatile
     private var welcomed = false
 
+    /** Wakes the wait between connections early (`reconnectNow`). */
+    private val kick = Channel<Unit>(Channel.CONFLATED)
+
+    @Volatile
+    private var forceReconnect = false
+
     @Synchronized
     fun start() {
         if (loop != null) return
@@ -111,6 +118,15 @@ class HubClient(
     }
 
     val isConnected: Boolean get() = socket != null && welcomed
+
+    /** The network changed (Wi-Fi to mobile data, or back online): drop a socket
+     *  that may be bound to the old one and connect again now, instead of
+     *  waiting for the 45 s silence timeout or the backoff. */
+    fun reconnectNow() {
+        forceReconnect = true
+        kick.trySend(Unit)
+        socket?.cancel()
+    }
 
     /** False when there is no socket (the frame is dropped). */
     fun send(frame: HubFrame): Boolean = socket?.send(frame.encoded()) ?: false
@@ -133,11 +149,26 @@ class HubClient(
                 }
                 is Outcome.Closed -> emit(Event.Disconnected(outcome.reason))
             }
+            if (takeForced()) {
+                backoff = 1_000
+                continue
+            }
             // Reset only after a connection that lasted, or a flapping link becomes a hot loop.
             if (System.currentTimeMillis() - started > 60_000) backoff = 1_000
-            delay(backoff)
+            withTimeoutOrNull(backoff) { kick.receive() }
+            if (takeForced()) {
+                backoff = 1_000
+                continue
+            }
             backoff = minOf(backoff * 2, 30_000)
         }
+    }
+
+    private fun takeForced(): Boolean {
+        if (!forceReconnect) return false
+        forceReconnect = false
+        kick.tryReceive()
+        return true
     }
 
     private sealed interface Outcome {

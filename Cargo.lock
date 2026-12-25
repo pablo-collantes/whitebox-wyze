@@ -1926,6 +1926,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "wb-analyze"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "wb-loadgen",
+ "wb-media",
+ "wb-proto",
+ "wb-trust",
+]
+
+[[package]]
 name = "wb-core"
 version = "0.1.0"
 dependencies = [

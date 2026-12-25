@@ -217,6 +217,8 @@ pub fn run(
     }
     let mut next_light = Instant::now() + Duration::from_secs(2);
     let mut last_video = Instant::now();
+    let mut last_video_pts_us: Option<u64> = None;
+    let mut audio_pts_offset_us: Option<i64> = None;
     let mut fake_stall = false;
     let mut next_stall_check = Instant::now();
     let mut heartbeat: u64 = 0;
@@ -660,6 +662,7 @@ pub fn run(
                         continue;
                     }
                     let pts_us = frame.pts_us().max(0) as u64;
+                    last_video_pts_us = Some(pts_us);
                     let data: &[u8] = match frame.as_contiguous() {
                         Some(d) => d,
                         None => {
@@ -701,7 +704,30 @@ pub fn run(
                     if !listeners && rec_now.is_none() {
                         continue;
                     }
-                    let pts_us = f.pts_us().max(0) as u64;
+                    let raw_pts_us = f.pts_us().max(0) as u64;
+                    // Keep audio timestamps locked to the video clock: Ingenic libimp's
+                    // audio and video hardware clocks drift apart over days of uptime
+                    // (~50 ppm), which otherwise breaks A/V sync and playback pacing.
+                    let pts_us = if let Some(v_pts) = last_video_pts_us {
+                        let raw_diff = (raw_pts_us as i128 - v_pts as i128).clamp(i64::MIN as i128, i64::MAX as i128) as i64;
+                        let off = match audio_pts_offset_us {
+                            None => raw_diff,
+                            Some(prev) => {
+                                let err = raw_diff.saturating_sub(prev);
+                                if err.abs() > 250_000 {
+                                    raw_diff
+                                } else if err.abs() > 40_000 {
+                                    prev.saturating_add(err.clamp(-200, 200))
+                                } else {
+                                    prev
+                                }
+                            }
+                        };
+                        audio_pts_offset_us = Some(off);
+                        (raw_pts_us as i128 - off as i128).max(0) as u64
+                    } else {
+                        raw_pts_us
+                    };
                     match enc.encode(f.samples(), &mut opus_buf) {
                         Ok(len) => {
                             if listeners {
@@ -1484,6 +1510,7 @@ fn control(
             match Feed::start(dirs, ctx.rec_keyring.cloned(), start_ms, speed, id) {
                 Ok(feed) => {
                     log::info!("peer {}: playback from {start_ms} at {speed}x", peer.session);
+                    peer.watching = true;
                     peer.playback = Some(feed); // replaces (ends) any previous playback
                     vec![]
                 }

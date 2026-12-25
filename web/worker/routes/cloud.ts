@@ -224,11 +224,14 @@ export const cloudRoutes = new Hono<AppEnv>()
 		const camera = c.req.query("camera") ?? "";
 		const prefix = c.req.query("prefix") ?? "";
 		const limit = parseIntQuery(c, "limit", 2000);
+		const afterMsRaw = c.req.query("after_ms");
+		const afterMs = afterMsRaw !== undefined ? Number(afterMsRaw) : undefined;
+		const afterKey = c.req.query("after_key") ?? undefined;
 
 		const camAuth = await authenticateCameraLocal(c.req.raw, c.env);
 		if (camAuth) {
 			if (camera && camera !== camAuth.camera) return jsonError(c, "unauthorized", 401);
-			const list = await getHub(c.env).cloudListObjects(camAuth.camera, prefix, limit, camAuth.nonce);
+			const list = await getHub(c.env).cloudListObjects(camAuth.camera, prefix, limit, camAuth.nonce, afterMs, afterKey);
 			if (!list) return jsonError(c, "unauthorized", 401);
 			return c.json<CloudListResponse>(list);
 		}
@@ -237,7 +240,7 @@ export const cloudRoutes = new Hono<AppEnv>()
 		if (!devToken || !camera || !(await getHub(c.env).verifyDevice(camera, devToken, "cloud"))) {
 			return jsonError(c, "unauthorized", 401);
 		}
-		const list = await getHub(c.env).cloudListObjects(camera, prefix, limit);
+		const list = await getHub(c.env).cloudListObjects(camera, prefix, limit, undefined, afterMs, afterKey);
 		if (!list) return jsonError(c, "unauthorized", 401);
 		return c.json<CloudListResponse>(list);
 	})

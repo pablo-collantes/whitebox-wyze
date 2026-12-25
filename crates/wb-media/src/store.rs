@@ -68,39 +68,78 @@ pub fn list_segments(dir: &Path) -> Vec<Segment> {
 }
 
 /// Completed segments PLUS any active in-progress `<start_ms>.wbrec.part`
+/// segment in the given directories, sorted oldest first.
+fn list_segments_live_in_dirs(dirs: &[PathBuf], now_ms: u64) -> Vec<Segment> {
+    let mut out = Vec::new();
+    let mut seen: HashSet<u64> = HashSet::new();
+    for d in dirs {
+        for e in fs::read_dir(d).into_iter().flatten().flatten() {
+            let path = e.path();
+            let Some(name) = path.file_name().and_then(|n| n.to_str()) else { continue };
+            if let Some(stem) = name.strip_suffix(".wbrec") {
+                let Some((a, b)) = stem.split_once('-') else { continue };
+                if let (Ok(start_ms), Ok(end_ms)) = (a.parse(), b.parse()) {
+                    let bytes = e.metadata().map(|m| m.len()).unwrap_or(0);
+                    if seen.insert(start_ms) {
+                        out.push(Segment { start_ms, end_ms, bytes, path });
+                    }
+                }
+            }
+        }
+    }
+    for d in dirs {
+        for e in fs::read_dir(d).into_iter().flatten().flatten() {
+            let path = e.path();
+            let Some(start_ms) = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .and_then(|n| n.strip_suffix(".wbrec.part"))
+                .and_then(|n| n.parse::<u64>().ok())
+            else {
+                continue;
+            };
+            if seen.contains(&start_ms) {
+                continue;
+            }
+            let bytes = e.metadata().map(|m| m.len()).unwrap_or(0);
+            if bytes <= crate::container::HEADER_LEN_V2 {
+                continue;
+            }
+            seen.insert(start_ms);
+            out.push(Segment {
+                start_ms,
+                end_ms: now_ms.max(start_ms.saturating_add(1_000)),
+                bytes,
+                path,
+            });
+        }
+    }
+    out.sort_by_key(|s| s.start_ms);
+    out
+}
+
+/// Completed segments PLUS any active in-progress `<start_ms>.wbrec.part`
 /// segment (with `bytes > 36`, `end_ms = now_ms.max(start_ms + 1_000)`),
 /// sorted oldest first. Lets playback and timeline queries reach footage right
 /// up to the current second without waiting for a segment to finalize.
 pub fn list_segments_live(dir: &Path, now_ms: u64) -> Vec<Segment> {
-    let mut out = list_segments(dir);
-    let mut seen: HashSet<u64> = out.iter().map(|s| s.start_ms).collect();
-    for e in segment_dirs(dir).iter().flat_map(|d| fs::read_dir(d).into_iter().flatten().flatten()) {
-        let path = e.path();
-        let Some(start_ms) = path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .and_then(|n| n.strip_suffix(".wbrec.part"))
-            .and_then(|n| n.parse::<u64>().ok())
-        else {
-            continue;
-        };
-        if seen.contains(&start_ms) {
-            continue;
+    list_segments_live_in_dirs(&segment_dirs(dir), now_ms)
+}
+
+/// Fast-path listing for playback seek: only inspects the flat top-level dir
+/// and the 3 hour buckets surrounding `start_ms` (`bucket - 1`, `bucket`,
+/// `bucket + 1`) so opening a recording avoids scanning dozens of unrelated
+/// hour directories on a slow SD card.
+pub fn list_segments_live_near(dir: &Path, start_ms: u64, now_ms: u64) -> Vec<Segment> {
+    let bucket = start_ms / BUCKET_MS;
+    let mut dirs = vec![dir.to_path_buf()];
+    for b in bucket.saturating_sub(1)..=bucket.saturating_add(1) {
+        let p = dir.join(b.to_string());
+        if p.is_dir() {
+            dirs.push(p);
         }
-        let bytes = e.metadata().map(|m| m.len()).unwrap_or(0);
-        if bytes <= crate::container::HEADER_LEN_V2 {
-            continue;
-        }
-        seen.insert(start_ms);
-        out.push(Segment {
-            start_ms,
-            end_ms: now_ms.max(start_ms.saturating_add(1_000)),
-            bytes,
-            path,
-        });
     }
-    out.sort_by_key(|s| s.start_ms);
-    out
+    list_segments_live_in_dirs(&dirs, now_ms)
 }
 
 /// A motion event bookmark over the continuous recording (wall ms).

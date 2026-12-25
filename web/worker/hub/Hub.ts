@@ -224,15 +224,17 @@ export class Hub extends DurableObject<HubEnv> {
 		return { ok: true, ...this.cloudStore.recordDelete(camera, objKeys) };
 	}
 
-	/** List tracked cloud objects for `camera`, optionally filtered by key prefix. */
+	/** List tracked cloud objects for `camera`, optionally filtered by key prefix and cursor. */
 	async cloudListObjects(
 		camera: string,
 		prefix = "",
 		limit = 2000,
 		nonce?: CameraNonce | null,
+		afterMs?: number,
+		afterKey?: string,
 	): Promise<CloudListResponse | null> {
 		if (!this.acceptCameraNonce(nonce)) return null;
-		return this.cloudStore.listObjects(camera, prefix, limit);
+		return this.cloudStore.listObjects(camera, prefix, limit, afterMs, afterKey);
 	}
 
 	/** Authoritative cloud storage summary for one camera. */

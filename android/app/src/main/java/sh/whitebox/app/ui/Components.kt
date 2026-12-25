@@ -5,6 +5,7 @@ package sh.whitebox.app.ui
 import android.graphics.Bitmap
 import android.text.format.DateFormat
 import android.text.format.DateUtils
+import android.view.WindowManager
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -20,12 +21,18 @@ import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.WindowInsetsSides
 import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.foundation.layout.displayCutout
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBars
+import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.union
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -38,6 +45,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.LocalContentColor
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.ScaffoldDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -45,6 +53,7 @@ import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
@@ -57,6 +66,7 @@ import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontFamily
@@ -65,6 +75,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
+import androidx.compose.ui.window.DialogWindowProvider
 import com.google.zxing.BarcodeFormat
 import com.google.zxing.EncodeHintType
 import com.google.zxing.qrcode.QRCodeWriter
@@ -99,6 +110,11 @@ fun WhiteboxTheme(content: @Composable () -> Unit) {
     }
 }
 
+/** What content keeps clear of: the navigation buttons (at the bottom, or a side
+ *  in landscape) and a camera cutout at a side. Top bars handle the status bar. */
+val NavArea: WindowInsets
+    @Composable get() = WindowInsets.navigationBars.union(WindowInsets.displayCutout.only(WindowInsetsSides.Horizontal))
+
 /** A full-screen modal with a title bar: the iOS app's sheets. */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -115,8 +131,24 @@ fun Sheet(
         onDismissRequest = { if (dismissable) onDismiss() },
         properties = DialogProperties(usePlatformDefaultWidth = false, decorFitsSystemWindows = false, dismissOnClickOutside = false),
     ) {
+        // Compose lays a sheet out at the full screen height, but Android 15 keeps
+        // a dialog's window clear of the status bar, the cutout and the
+        // navigation buttons, which cut off the bottom of every sheet. The whole
+        // screen instead: the Scaffold insets the content for the bars.
+        val view = LocalView.current
+        DisposableEffect(view) {
+            val provider = generateSequence(view.parent) { it.parent }.firstOrNull { it is DialogWindowProvider } as? DialogWindowProvider
+            provider?.window?.let { w ->
+                w.attributes = w.attributes.apply {
+                    fitInsetsTypes = 0
+                    layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
+                }
+            }
+            onDispose {}
+        }
         Scaffold(
             containerColor = Color.Black,
+            contentWindowInsets = ScaffoldDefaults.contentWindowInsets.union(WindowInsets.displayCutout.only(WindowInsetsSides.Horizontal)),
             topBar = {
                 CenterAlignedTopAppBar(
                     title = { Text(title, fontWeight = FontWeight.SemiBold, fontSize = 17.sp) },
@@ -126,6 +158,7 @@ fun Sheet(
                         if (leading != null) TextButton(onClick = onDismiss) { Text(dismissLabel) }
                     },
                     colors = TopAppBarDefaults.centerAlignedTopAppBarColors(containerColor = Color.Black),
+                    windowInsets = TopAppBarDefaults.windowInsets.union(WindowInsets.displayCutout.only(WindowInsetsSides.Horizontal)),
                 )
             },
         ) { content(it) }
@@ -150,8 +183,10 @@ fun Section(header: String? = null, footer: String? = null, footerColor: Color =
 
 /** A row whose switch the whole row toggles (an iOS Toggle row). */
 @Composable
-fun SwitchRow(label: String, checked: Boolean, onChange: (Boolean) -> Unit) {
-    Row2(label, modifier = Modifier.clickable { onChange(!checked) }) { androidx.compose.material3.Switch(checked, onChange) }
+fun SwitchRow(label: String, checked: Boolean, enabled: Boolean = true, onChange: (Boolean) -> Unit) {
+    Row2(label, modifier = Modifier.clickable(enabled = enabled) { onChange(!checked) }.alpha(if (enabled) 1f else 0.5f)) {
+        androidx.compose.material3.Switch(checked, onChange, enabled = enabled)
+    }
 }
 
 @Composable
@@ -269,12 +304,35 @@ object Fmt {
 
     fun date(context: android.content.Context, ms: Long): String = DateFormat.getMediumDateFormat(context).format(Date(ms))
 
+    /** "Dec 9", in the phone's language. */
+    fun day(ms: Long): String = pattern("MMMd").format(Date(ms))
+
+    /** "Dec", in the phone's language. */
+    fun monthShort(ms: Long): String = java.text.SimpleDateFormat("MMM", java.util.Locale.getDefault()).format(Date(ms))
+
+    /** "Today", "Yesterday", else "Wed, Dec 9". */
+    fun dayHeading(ms: Long): String = when {
+        DateUtils.isToday(ms) -> "Today"
+        DateUtils.isToday(ms + DateUtils.DAY_IN_MILLIS) -> "Yesterday"
+        else -> pattern("EEEMMMd").format(Date(ms))
+    }
+
+    private fun pattern(skeleton: String): java.text.SimpleDateFormat {
+        val locale = java.util.Locale.getDefault()
+        return java.text.SimpleDateFormat(DateFormat.getBestDateTimePattern(locale, skeleton), locale)
+    }
+
     fun duration(ms: Long): String {
         val s = (ms / 1000).toInt()
         return if (s < 60) "${maxOf(1, s)}s" else "${s / 60}m ${s % 60}s"
     }
 
-    fun relative(ms: Long): String = DateUtils.getRelativeTimeSpanString(ms, System.currentTimeMillis(), DateUtils.MINUTE_IN_MILLIS).toString()
+    fun relative(ms: Long): String {
+        val now = System.currentTimeMillis()
+        // Not "0 minutes ago".
+        if (now - ms in 0 until DateUtils.MINUTE_IN_MILLIS) return "Just now"
+        return DateUtils.getRelativeTimeSpanString(ms, now, DateUtils.MINUTE_IN_MILLIS).toString()
+    }
 
     fun stats(s: StreamStats): String {
         val res = s.height?.let { "${it}p" } ?: ""

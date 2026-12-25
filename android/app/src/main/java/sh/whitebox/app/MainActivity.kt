@@ -49,8 +49,15 @@ class MainActivity : FragmentActivity() {
         intent ?: return
         intent.data?.let { app.model.open(it.toString()) }
         intent.getStringExtra(Notifications.EXTRA_CAMERA)?.let { id ->
-            if (app.model.cameras.any { it.id == id }) app.model.path = listOf(id)
+            if (app.model.cameras.none { it.id == id }) return@let
+            // A motion alert: straight to its recording.
+            val at = intent.getLongExtra(Notifications.EXTRA_AT, 0L)
+            if (at > 0) app.model.session(id)?.requestAlertPlayback(at)
+            app.model.path = listOf(id)
         }
+        // Handled once: not again when the activity is recreated.
+        intent.removeExtra(Notifications.EXTRA_CAMERA)
+        intent.removeExtra(Notifications.EXTRA_AT)
     }
 
     override fun onResume() {

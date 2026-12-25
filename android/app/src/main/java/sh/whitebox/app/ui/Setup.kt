@@ -32,12 +32,14 @@ import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextField
 import androidx.compose.material3.TextFieldDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -48,6 +50,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardCapitalization
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
@@ -58,6 +61,8 @@ import androidx.compose.ui.unit.sp
 import sh.whitebox.app.LocalActivity
 import sh.whitebox.app.WhiteboxApp
 import sh.whitebox.app.model.SetupFlow
+import sh.whitebox.kit.CameraName
+import sh.whitebox.kit.DeviceRole
 import sh.whitebox.kit.SetupCode
 
 @Composable
@@ -83,9 +88,10 @@ fun SetupSheet(app: WhiteboxApp, onDismiss: () -> Unit) {
     Sheet("Set Up Camera", close, dismissLabel = "Cancel", dismissable = flow == null) { pad ->
         val f = flow
         if (f != null) {
-            SetupCodeView(f, Modifier.padding(pad)) { camera ->
+            SetupCodeView(f, Modifier.padding(pad)) { camera, name ->
                 onDismiss()
                 model.add(camera)
+                name?.let { model.session(camera.id)?.renameWhenConnected(it) }
             }
             return@Sheet
         }
@@ -145,9 +151,11 @@ fun SetupSheet(app: WhiteboxApp, onDismiss: () -> Unit) {
     }
 }
 
+/** `onPaired`: the camera, and a new name for it (null: keep the camera's). */
 @Composable
-private fun SetupCodeView(flow: SetupFlow, modifier: Modifier, onPaired: (sh.whitebox.app.store.PairedCamera) -> Unit) {
+private fun SetupCodeView(flow: SetupFlow, modifier: Modifier, onPaired: (sh.whitebox.app.store.PairedCamera, String?) -> Unit) {
     val activity = LocalActivity.current
+    var name by remember { mutableStateOf("") }
     // Keep the screen awake. Not full brightness: through the camera a bright
     // screen in a dim room blows out into a white blur.
     DisposableEffect(Unit) {
@@ -169,6 +177,10 @@ private fun SetupCodeView(flow: SetupFlow, modifier: Modifier, onPaired: (sh.whi
         when (val phase = flow.phase) {
             SetupFlow.Phase.Showing, is SetupFlow.Phase.Claiming -> {
                 QrCode(flow.text, Modifier.widthIn(max = 330.dp), label = "Setup code for the camera")
+                Text(
+                    flow.code.wifi?.let { "Includes Wi-Fi: ${it.ssid}" } ?: "No Wi-Fi: only for a camera that is already online",
+                    fontSize = 13.sp, color = Secondary,
+                )
                 Column(verticalArrangement = Arrangement.spacedBy(12.dp), modifier = Modifier.padding(horizontal = 8.dp)) {
                     Step(1, "Hold the camera's button for 5 seconds until it beeps. A new camera is already listening.")
                     Step(2, "Hold this screen steady, facing the lens, about 30 cm (1 ft) away.")
@@ -188,7 +200,21 @@ private fun SetupCodeView(flow: SetupFlow, modifier: Modifier, onPaired: (sh.whi
                 Icon(Icons.Filled.CheckCircle, null, tint = Color(0xFF30D158), modifier = Modifier.size(64.dp))
                 Text("${phase.camera.camera.name} is yours", fontWeight = FontWeight.Bold, fontSize = 22.sp)
                 Text("Only phones you approve can see it.", color = Secondary)
-                Button(onClick = { onPaired(phase.camera) }, shape = RoundedCornerShape(14.dp), modifier = Modifier.fillMaxWidth().height(52.dp)) {
+                if (phase.camera.role == DeviceRole.OWNER) {
+                    LaunchedEffect(Unit) { if (name.isEmpty()) name = phase.camera.camera.name }
+                    OutlinedTextField(
+                        name, { name = it }, label = { Text("Name") }, singleLine = true, modifier = Modifier.fillMaxWidth(),
+                        keyboardOptions = KeyboardOptions(capitalization = KeyboardCapitalization.Words, imeAction = ImeAction.Done),
+                    )
+                    Text(
+                        "Name it after where it is, like Front Door. Every phone that uses it sees this name.",
+                        fontSize = 13.sp, color = Secondary, textAlign = TextAlign.Center,
+                    )
+                }
+                Button(onClick = {
+                    val n = CameraName.check(name).getOrNull()
+                    onPaired(phase.camera, n.takeIf { it != phase.camera.camera.name })
+                }, shape = RoundedCornerShape(14.dp), modifier = Modifier.fillMaxWidth().height(52.dp)) {
                     Text("Open Live View", fontSize = 17.sp)
                 }
             }

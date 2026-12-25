@@ -106,7 +106,7 @@ Device → camera:
 | `hangup` | `session` | registered device |
 | `claim` | `secret`, `device: DeviceInfo` | the phone whose setup code the camera read |
 | `join` | `secret`, `device: DeviceInfo` | anyone holding an owner's invite |
-| `notify` | `settings: {token, env, key, mode}` | registered device (see "Push alerts") |
+| `notify` | `settings: {token, env, key, mode, images, classes?, direct?}` | registered device (see "Push alerts") |
 
 Camera → device:
 
@@ -119,6 +119,7 @@ Camera → device:
 | `join_denied` | `request_id` |
 | `join_request` | `request: PendingJoin`: to owners, when someone asks to join |
 | `event` | `event: CameraEvent` (motion) |
+| `alert` | `note: PushNote`: a motion alert, to a phone with no push service (see "Push alerts") |
 | `revoked` | (none): this device was removed |
 
 ```
@@ -329,6 +330,17 @@ picture. The relay learns that an alert had a picture and when phones fetch
 it; it can't open it, swap in another alert's picture, or forge one. A phone
 not alerted never gets K. Lock-screen previews follow iOS's Show Previews.
 
+**Phones without a push service (Android).** A phone with no APNs token
+can say `direct: true` in its settings: it keeps its hub socket open for
+alerts (android/README.md). The camera then seals the same note, `img` and
+`labels` included, in an ordinary sealed box to that device
+(`{"type":"alert","note":{…}}`: encrypted to its key, signed by the
+camera's) and sends it through the hub after the picture, instead of a
+push. Modes, the cooldown, `images` and `classes` apply as they do for push.
+The phone fetches and opens the picture as above. The relay sees one more
+sealed box go to that phone per alert, which it can't read. An empty token
+without `direct` still means no alerts.
+
 **Presence (phone → hub → camera).** The app can keep a **home** geofence
 (`CLMonitor`, about 150 m, "Always" location access). The phone's location
 never leaves it; it reports only home/away, on each crossing. A geofence
@@ -527,7 +539,8 @@ media loop.
   phone whose Keystore can't do ECDH keeps software keys, sealed with a
   Keystore AES key. Unlike iOS, the keys are usable while the phone is locked:
   motion alerts come over the app's own hub connection, which signs in and
-  opens the camera's `event` boxes in the background (android/README.md).
+  opens the camera's `event` and `alert` boxes in the background
+  (android/README.md).
 * Pairings and push keys are files sealed with a Keystore AES key, in
   storage that is never backed up or transferred.
 * Approving or declining a join, removing a device and developer mode require
