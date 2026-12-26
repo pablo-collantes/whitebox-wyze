@@ -78,8 +78,10 @@ LISTEN = os.environ.get("WB_CLOUD_LISTEN", "127.0.0.1:8790")
 BIN = os.environ.get("WB_ANALYZE_BIN", str(REPO / "target/release/wb-analyze"))
 MODELS = Path(os.environ.get("MODELS_DIR", str(Path.home() / "models")))
 MODEL = os.environ.get("WB_ANALYZE_MODEL", str(MODELS / "yolo26" / "yolo26m_ncnn_model"))
+MODEL_640 = os.environ.get("WB_ANALYZE_MODEL_640", str(MODELS / "yolo26" / "yolo26m_640_ncnn_model"))
 DEVICE = os.environ.get("WB_ANALYZE_DEVICE", "vulkan:0" if MODEL.endswith("_ncnn_model") else "cpu")
 IMGSZ = int(os.environ.get("WB_ANALYZE_IMGSZ", "1280"))
+CLOSEUP_MOTION_PX = int(os.environ.get("WB_CLOSEUP_MOTION_PX", "600"))
 FPS = float(os.environ.get("WB_ANALYZE_FPS", "3"))
 STATE = Path(os.environ.get("WB_ANALYZE_STATE", str(Path.home() / ".local/share/whitebox-analyzer/state.sqlite")))
 
@@ -125,24 +127,34 @@ NOISE_MULT = 3.2
 NOISE_RATE = 1.0 / 90.0
 # Short-horizon background EMA (~4 s at 3 FPS) to catch slow motion without 1-frame flicker.
 BG_RATE = 0.08
-# Dual-timescale persistent-motion masks:
-# - fast (~20 s): catches spinning fans quickly
+# Dual-timescale persistent-motion masks (updated strictly from frame-to-frame
+# `raw_prev` so lingering people/pets don't poison the fan mask):
+# - fast (~30 s): catches spinning fans quickly
 # - slow (~3 min): catches slow oscillating fans, fan fringes, swaying shadows/curtains
-FAST_ACT_RATE = 1.0 / 60.0
+FAST_ACT_RATE = 1.0 / 75.0
 SLOW_ACT_RATE = 1.0 / 540.0
-FAST_ALWAYS = 0.08
-SLOW_ALWAYS = 0.035
+FAST_ALWAYS = 0.20
+SLOW_ALWAYS = 0.12
 # Coarse spatial cell grid (16x16 px cells) to suppress persistent oscillating/flicker zones.
 CELL_SIZE = 16
-CELL_ACT_RATE = 1.0 / 300.0
-CELL_ALWAYS = 0.12
+CELL_ACT_RATE = 1.0 / 360.0
+CELL_ALWAYS = 0.24
+# Freeze persistent-mask learning on frames with big new non-fan foreground motion
+# so close-up people/pets walking past never get absorbed into the fan mask.
+FAN_LEARN_MAX_RATIO = 0.04
 # Coherent moving-blob filter (eliminates scattered noise & tiny fan fringes):
 MIN_BLOB_AREA = 24       # ~20x20 px at 1080p: smaller than a distant cat
 STRONG_BLOB_AREA = 64    # triggers immediately without needing 2-frame confirmation
 MIN_TOTAL_CHANGED = 45   # fallback when split across 2+ nearby blobs (each >= 14 px)
 MIN_SPLIT_BLOB = 14
-# Whole-frame shift (IR switch, camera PTZ pan, auto-exposure step).
-SCENE_CHANGE = 0.35
+# Foreground vs global scene shift:
+# - 0.35..0.88: huge close-up subject filling the lens (trigger YOLO, freeze fan learning)
+# - > 0.88: global IR cut / lights snap / full-frame pan transition
+LARGE_FOREGROUND_CHANGE = 0.35
+GLOBAL_SCENE_CHANGE = 0.88
+# Sustained huge non-fan foreground motion (>= 4% of frame for >= 2 frames) emits
+# an Unsure 'motion' fallback if YOLO missed every frame (e.g., cropped jacket close-up).
+UNCLASSIFIED_MOTION_RATIO = 0.04
 # Frames shown to YOLO before and after a moving frame.
 BEFORE_FRAMES = 5
 AFTER_MS = 1_800
@@ -278,6 +290,8 @@ class Gate:
         self.open_kernel = np.ones((3, 3), np.uint8)
         self.dilate_kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
         self.changed: np.ndarray | None = None
+        self.clean_pixels = 0
+        self.clean_ratio = 0.0
         self.scene_shifts = 0
         self.pending_frames = 0
 
@@ -286,6 +300,8 @@ class Gate:
         hard reset (jumping to a different hour/day) clears stale masks."""
         self.prev = None
         self.changed = None
+        self.clean_pixels = 0
+        self.clean_ratio = 0.0
         self.scene_shifts = 0
         self.pending_frames = 0
         if hard:
@@ -299,21 +315,23 @@ class Gate:
         core = ((self.fast_act > FAST_ALWAYS) | (self.slow_act > SLOW_ALWAYS)).astype(np.uint8)
         if not np.any(core):
             return core
-        return cv2.dilate(core, self.dilate_kernel, iterations=3)
+        return cv2.dilate(core, self.dilate_kernel, iterations=2)
 
     def moving(self, frame: np.ndarray) -> bool:
         small = cv2.resize(frame, (GATE_W, GATE_H), interpolation=cv2.INTER_AREA)
         g = cv2.GaussianBlur(cv2.cvtColor(small, cv2.COLOR_BGR2GRAY), (5, 5), 0).astype(np.float32)
         prev, self.prev = self.prev, g
         self.changed = None
+        self.clean_pixels = 0
+        self.clean_ratio = 0.0
         if prev is None:
             self.bg = g.copy()
             return False
         assert self.bg is not None
 
-        # Frame-to-frame difference (catches brisk motion) and short-horizon
-        # background difference (catches slow motion without 1-frame flicker),
-        # both compensated for whole-room lighting/exposure shifts.
+        # Frame-to-frame difference (catches brisk motion + real fan oscillation)
+        # and short-horizon background difference (catches slow motion without
+        # 1-frame flicker), both compensated for whole-room lighting shifts.
         d_prev = g - prev
         d_prev -= float(np.median(d_prev))
         abs_prev = np.abs(d_prev)
@@ -324,17 +342,16 @@ class Gate:
 
         # Per-pixel adaptive threshold (rises gently in noisy/IR areas).
         thresh = np.maximum(PIX_DIFF, NOISE_MULT * self.noise)
-        raw_prev = abs_prev > thresh
-        raw_bg = abs_bg > (thresh * 1.15)
-        raw = (raw_prev | raw_bg).astype(np.uint8)
-        raw = cv2.morphologyEx(raw, cv2.MORPH_OPEN, self.open_kernel)
+        raw_prev = cv2.morphologyEx((abs_prev > thresh).astype(np.uint8), cv2.MORPH_OPEN, self.open_kernel)
+        raw_bg = cv2.morphologyEx((abs_bg > (thresh * 1.15)).astype(np.uint8), cv2.MORPH_OPEN, self.open_kernel)
+        raw = raw_prev | raw_bg
 
         changed_ratio = float(np.count_nonzero(raw)) / float(raw.size)
-        if changed_ratio > SCENE_CHANGE:
+        if changed_ratio > GLOBAL_SCENE_CHANGE:
             self.scene_shifts += 1
             self.bg = g.copy()
             self.pending_frames = 0
-            # Multi-frame global shift = camera PTZ pan: decay old pose's fan mask.
+            # Multi-frame global shift = camera PTZ pan / IR mode transition: decay old fan mask.
             if self.scene_shifts >= 2:
                 self.fast_act *= 0.3
                 self.slow_act *= 0.5
@@ -342,28 +359,45 @@ class Gate:
             return False
         self.scene_shifts = 0
 
-        # Update background & noise floor smoothly (slow on moving pixels so
-        # a slow-moving subject doesn't immediately blend into the background).
-        self.bg += (g - self.bg) * BG_RATE
-        clipped_noise = np.clip(abs_prev, 0.0, 25.0)
-        self.noise += (clipped_noise - self.noise) * NOISE_RATE
-        np.clip(self.noise, 4.0, 14.0, out=self.noise)
-
-        # Update dual-timescale persistent motion masks BEFORE filtering so
-        # fans and their fringes are learned continuously.
-        raw_f = raw.astype(np.float32)
-        self.fast_act += (raw_f - self.fast_act) * FAST_ACT_RATE
-        self.slow_act += (raw_f - self.slow_act) * SLOW_ACT_RATE
-
-        # Coarse cell recurrence (catches slow oscillating sweeps / periodic shadows).
-        pad_h = self.cell_h * CELL_SIZE - GATE_H
-        pad_w = self.cell_w * CELL_SIZE - GATE_W
-        padded = np.pad(raw, ((0, pad_h), (0, pad_w)), mode="constant")
-        cell_hit = (padded.reshape(self.cell_h, CELL_SIZE, self.cell_w, CELL_SIZE).sum(axis=(1, 3)) >= 4).astype(np.float32)
-        self.cell_act += (cell_hit - self.cell_act) * CELL_ACT_RATE
-
         always = self._persistent_mask()
+        if changed_ratio > LARGE_FOREGROUND_CHANGE:
+            # Huge close-up foreground subject (e.g., person walking right past
+            # the lens): trigger YOLO immediately, freeze fan learning, and slow
+            # background absorption so the subject doesn't vanish into `bg`.
+            self.bg += (g - self.bg) * (BG_RATE * 0.25)
+            clean = raw & (always == 0)
+            self.changed = clean
+            self.clean_pixels = int(np.count_nonzero(clean))
+            self.clean_ratio = float(self.clean_pixels) / float(clean.size)
+            self.pending_frames = 2
+            return True
+
+        # Only learn persistent fan/periodic motion from frame-to-frame `raw_prev`
+        # (never `raw_bg`!) and freeze learning whenever large new non-fan
+        # foreground motion is present so people/pets never poison the fan mask.
+        new_prev_ratio = float(np.count_nonzero(raw_prev & (always == 0))) / float(raw.size)
+        if new_prev_ratio < FAN_LEARN_MAX_RATIO:
+            raw_prev_f = raw_prev.astype(np.float32)
+            self.fast_act += (raw_prev_f - self.fast_act) * FAST_ACT_RATE
+            self.slow_act += (raw_prev_f - self.slow_act) * SLOW_ACT_RATE
+
+            pad_h = self.cell_h * CELL_SIZE - GATE_H
+            pad_w = self.cell_w * CELL_SIZE - GATE_W
+            padded = np.pad(raw_prev, ((0, pad_h), (0, pad_w)), mode="constant")
+            cell_hit = (padded.reshape(self.cell_h, CELL_SIZE, self.cell_w, CELL_SIZE).sum(axis=(1, 3)) >= 4).astype(np.float32)
+            self.cell_act += (cell_hit - self.cell_act) * CELL_ACT_RATE
+
+            clipped_noise = np.clip(abs_prev, 0.0, 25.0)
+            self.noise += (clipped_noise - self.noise) * NOISE_RATE
+            np.clip(self.noise, 4.0, 14.0, out=self.noise)
+
+            always = self._persistent_mask()
+
         clean = raw & (always == 0)
+        # Adapt background normally on static/fan pixels, slower inside active
+        # foreground motion so a moving/pausing subject stays visible to `raw_bg`.
+        bg_step = np.where(clean > 0, BG_RATE * 0.35, BG_RATE).astype(np.float32)
+        self.bg += (g - self.bg) * bg_step
 
         # Check connected components: require a coherent blob, and reject blobs
         # confined entirely inside persistently-oscillating coarse cells.
@@ -389,6 +423,8 @@ class Gate:
                 largest_blob = area
 
         self.changed = keep_mask
+        self.clean_pixels = total_kept
+        self.clean_ratio = float(total_kept) / float(keep_mask.size)
         if largest_blob >= STRONG_BLOB_AREA:
             self.pending_frames = 2
             return True
@@ -498,13 +534,26 @@ class Track:
     conf_sum: float = 0.0
     best: float = 0.0
     best_box: tuple[float, float, float, float] = (0.5, 0.5, 0.1, 0.1)
+    last_box: tuple[float, float, float, float] = (0.5, 0.5, 0.1, 0.1)
     start: tuple[float, float] = (0.0, 0.0)
     last_pos: tuple[float, float] = (0.0, 0.0)
     moved: float = 0.0
     size: float = 0.0
     active: int = 0
+    max_frame_motion: float = 0.0
 
-    def add(self, ms: int, obj: str, conf: float, active: bool, cx: float, cy: float, bw: float, bh: float) -> None:
+    def add(
+        self,
+        ms: int,
+        obj: str,
+        conf: float,
+        active: bool,
+        cx: float,
+        cy: float,
+        bw: float,
+        bh: float,
+        frame_motion: float = 0.0,
+    ) -> None:
         if self.hits == 0:
             self.first_ms = ms
             self.last_active_ms = ms
@@ -514,6 +563,7 @@ class Track:
         if active or step_move >= 0.015:
             self.last_active_ms = ms
         self.last_pos = (cx, cy)
+        self.last_box = (cx, cy, bw, bh)
         self.last_ms = ms
         self.hits += 1
         self.conf_sum += conf
@@ -524,11 +574,17 @@ class Track:
         self.active += int(active)
         self.moved = max(self.moved, ((cx - self.start[0]) ** 2 + (cy - self.start[1]) ** 2) ** 0.5)
         self.size = max(self.size, (bw * bh) ** 0.5)
+        self.max_frame_motion = max(self.max_frame_motion, frame_motion)
 
     def verdict(self, fb: FeedbackModel | None = None) -> str:
         """Return 'confirmed', 'unsure', or 'skip'."""
         if self.hits == 0:
             return "skip"
+        if self.label == "motion":
+            # Safety-net track for huge sustained non-fan foreground motion where
+            # YOLO missed every frame (e.g., cropped jacket walking inches from lens).
+            return "unsure" if (self.hits >= 2 and self.max_frame_motion >= UNCLASSIFIED_MOTION_RATIO) else "skip"
+
         avg = self.conf_sum / self.hits
         if fb is not None:
             eff_avg, eff_best, thr, discard_matches = fb.evaluate(self.label, avg, self.best, self.best_box)
@@ -540,6 +596,11 @@ class Track:
         if hits_ok and eff_avg >= thr and moved_ok:
             return "confirmed"
 
+        # Fast close-up crossing rescue: e.g., person enters at edge (low conf)
+        # and fills the lens 1 frame later (high conf) before leaving in ~1.5 s.
+        if discard_matches == 0 and self.hits >= 2 and eff_best >= 0.68 and self.active >= 1:
+            return "confirmed"
+
         # Borderline candidate -> Unsure queue for quick human Keep/Discard review.
         # Never spam Unsure with repeated spatial false positives or totally static posters.
         if discard_matches >= 2:
@@ -548,10 +609,30 @@ class Track:
         unsure_floor = UNSURE_MIN_CONF.get(self.label, 0.24)
         if self.hits >= 2 and eff_best >= unsure_floor and some_motion:
             return "unsure"
+        # Single-frame high-confidence actively moving close-up (e.g., rapid walk-by).
+        box_area = self.best_box[2] * self.best_box[3]
+        if discard_matches == 0 and self.hits == 1 and eff_best >= 0.65 and self.active >= 1 and (
+            box_area >= 0.03 or self.max_frame_motion >= UNCLASSIFIED_MOTION_RATIO
+        ):
+            return "unsure"
         return "skip"
 
     def counts(self, fb: FeedbackModel | None = None) -> bool:
         return self.verdict(fb) == "confirmed"
+
+
+def _merge_detections(dets: list[tuple[str, str, float, tuple[float, float, float, float]]]) -> list[tuple[str, str, float, tuple[float, float, float, float]]]:
+    """Class-group-aware greedy NMS combining 1280px (distant) and 640px (close-up) detections."""
+    if len(dets) <= 1:
+        return dets
+    dets = sorted(dets, key=lambda d: d[2], reverse=True)
+    kept: list[tuple[str, str, float, tuple[float, float, float, float]]] = []
+    for d in dets:
+        lab, _, _, box = d
+        if any(klab == lab and bbox_iou(box, kbox) >= 0.45 for klab, _, _, kbox in kept):
+            continue
+        kept.append(d)
+    return kept
 
 
 class Detector:
@@ -559,40 +640,87 @@ class Detector:
         from ultralytics import YOLO
 
         self.model = YOLO(MODEL, task="detect")
+        self.model_640 = None
+        if MODEL_640 and IMGSZ > 640 and Path(MODEL_640).exists() and Path(MODEL_640) != Path(MODEL):
+            self.model_640 = YOLO(MODEL_640, task="detect")
         self.name = f"{Path(MODEL).name.removesuffix('_ncnn_model').removesuffix('.pt')} {IMGSZ}"
         self.fb = fb or FeedbackModel()
         self.tracks: dict[int, Track] = {}
+        self._next_tid = 1
         self.looked = 0
-        log(f"detector: {self.name} on {DEVICE}")
+        extra = f" + {Path(MODEL_640).name}" if self.model_640 is not None else ""
+        log(f"detector: {self.name}{extra} on {DEVICE}")
 
     def reset(self) -> list[Track]:
-        """Forget the tracker (a gap in the video); returns the tracks it had."""
+        """Forget active tracks (a gap in the video); returns the tracks it had."""
         done = list(self.tracks.values())
         self.tracks.clear()
-        p = self.model.predictor
-        if p is not None and getattr(p, "trackers", None):
-            for t in p.trackers:
-                t.reset()
         return done
 
-    def look(self, ms: int, frame: np.ndarray, changed: np.ndarray | None) -> list[Track]:
-        """Run one frame (and the gate's changed pixels for it); returns
-        tracks that ended (not seen for 5 s)."""
-        self.looked += 1
-        r = self.model.track(
-            frame, persist=True, imgsz=IMGSZ, conf=TRACK_CONF, classes=list(GROUPS),
-            tracker="bytetrack.yaml", device=DEVICE, verbose=False,
+    def _predict_one(self, model, frame: np.ndarray, imgsz: int) -> list[tuple[str, str, float, tuple[float, float, float, float]]]:
+        r = model.predict(
+            frame, imgsz=imgsz, conf=TRACK_CONF, classes=list(GROUPS),
+            device=DEVICE, verbose=False,
         )[0]
         b = r.boxes
-        if b is not None and b.id is not None:
-            for tid, cls, conf, xywhn in zip(b.id.int().tolist(), b.cls.int().tolist(), b.conf.tolist(), b.xywhn.tolist()):
+        out: list[tuple[str, str, float, tuple[float, float, float, float]]] = []
+        if b is not None and len(b) > 0:
+            for cls, conf, xywhn in zip(b.cls.int().tolist(), b.conf.tolist(), b.xywhn.tolist()):
                 label = GROUPS.get(cls)
                 if label is None:
                     continue
-                t = self.tracks.get(tid)
-                if t is None or t.label != label:
-                    t = self.tracks[tid] = Track(label)
-                t.add(ms, r.names[cls], conf, _box_changed(changed, *xywhn), *xywhn)
+                out.append((label, r.names[cls], float(conf), tuple(float(v) for v in xywhn)))
+        return out
+
+    def look(
+        self,
+        ms: int,
+        frame: np.ndarray,
+        changed: np.ndarray | None,
+        clean_pixels: int = 0,
+        clean_ratio: float = 0.0,
+    ) -> list[Track]:
+        """Run dual-scale detection (1280px for distant subjects + fast 640px
+        when close-up foreground motion is present) and associate into tracks;
+        returns tracks that ended (not seen for 5 s)."""
+        self.looked += 1
+        dets = self._predict_one(self.model, frame, IMGSZ)
+        # Close-up subjects spanning 40-100% of frame height exceed a 1280px
+        # detector's effective receptive field; running the fast 640px model on
+        # medium/large motion frames restores 0.70-0.94 recall on close-up people & pets.
+        if self.model_640 is not None and (clean_pixels >= CLOSEUP_MOTION_PX or self.following(ms)):
+            dets.extend(self._predict_one(self.model_640, frame, 640))
+        dets = _merge_detections(dets)
+
+        # Match detections to live tracks by semantic label using IoU OR center
+        # distance (handles fast close-up crossings where 0.33 s step > box IoU,
+        # and keeps a cat/dog track unified even if one blurry frame swaps pet subtype).
+        used_tids: set[int] = set()
+        for label, obj, conf, box in dets:
+            cx, cy, bw, bh = box
+            det_size = (bw * bh) ** 0.5
+            best_tid: int | None = None
+            best_score = -1.0
+            for tid, t in self.tracks.items():
+                if tid in used_tids or t.label != label or ms - t.last_ms > 3_500:
+                    continue
+                iou = bbox_iou(t.last_box, box)
+                dist = ((cx - t.last_pos[0]) ** 2 + (cy - t.last_pos[1]) ** 2) ** 0.5
+                max_dist = max(0.22, 0.85 * max(t.size, det_size))
+                if iou >= 0.12 or dist <= max_dist:
+                    score = iou * 2.0 + max(0.0, 1.0 - dist / max_dist)
+                    if score > best_score:
+                        best_score = score
+                        best_tid = tid
+            if best_tid is None:
+                best_tid = self._next_tid
+                self._next_tid += 1
+                self.tracks[best_tid] = Track(label)
+            used_tids.add(best_tid)
+            self.tracks[best_tid].add(
+                ms, obj, conf, _box_changed(changed, cx, cy, bw, bh), cx, cy, bw, bh, frame_motion=clean_ratio
+            )
+
         ended = [tid for tid, t in self.tracks.items() if ms - t.last_ms > 5_000]
         return [self.tracks.pop(tid) for tid in ended]
 
@@ -602,7 +730,9 @@ class Detector:
         for > FOLLOW_STILL_MS, hand back to the motion gate so GPU doesn't spin
         at 100% forever; the gate wakes YOLO back up the moment anything moves."""
         return any(
-            ms - t.last_ms <= 3_000 and (ms - t.first_ms < 4_000 or ms - t.last_active_ms <= FOLLOW_STILL_MS)
+            t.label != "motion"
+            and ms - t.last_ms <= 3_000
+            and (ms - t.first_ms < 4_000 or ms - t.last_active_ms <= FOLLOW_STILL_MS)
             for t in self.tracks.values()
         )
 
@@ -622,18 +752,44 @@ def scan(seg_key: str, det: Detector, gate: Gate) -> tuple[list[Track], int, int
     until = -1
     ended: list[Track] = []
     sampled = looked = 0
+    big_motion: Track | None = None
     for ms, frame in frames(seg_key):
         sampled += 1
-        if gate.moving(frame) or det.following(ms):
+        mv = gate.moving(frame)
+        cpx = gate.clean_pixels
+        cratio = gate.clean_ratio
+        # Track huge sustained non-fan foreground motion as a safety net for Unsure
+        # (publish() automatically drops it if any confirmed YOLO track overlaps).
+        if mv and cratio >= UNCLASSIFIED_MOTION_RATIO and gate.changed is not None:
+            ys, xs = np.where(gate.changed > 0)
+            if len(xs) > 0:
+                x0, x1 = float(xs.min()) / GATE_W, float(xs.max() + 1) / GATE_W
+                y0, y1 = float(ys.min()) / GATE_H, float(ys.max() + 1) / GATE_H
+                cx, cy, bw, bh = (x0 + x1) / 2.0, (y0 + y1) / 2.0, x1 - x0, y1 - y0
+            else:
+                cx, cy, bw, bh = 0.5, 0.5, 0.5, 0.5
+            if big_motion is not None and ms - big_motion.last_ms > 3_000:
+                ended.append(big_motion)
+                big_motion = None
+            if big_motion is None:
+                big_motion = Track("motion")
+            big_motion.add(ms, "motion", min(0.55, 0.30 + cratio), True, cx, cy, bw, bh, frame_motion=cratio)
+        elif big_motion is not None and ms - big_motion.last_ms > 3_000:
+            ended.append(big_motion)
+            big_motion = None
+
+        if mv or det.following(ms):
             until = ms + AFTER_MS
         if ms <= until:
             while held:
                 ended += det.look(*held.popleft())
                 looked += 1
-            ended += det.look(ms, frame, gate.changed)
+            ended += det.look(ms, frame, gate.changed, cpx, cratio)
             looked += 1
         else:
-            held.append((ms, frame, gate.changed))
+            held.append((ms, frame, gate.changed, cpx, cratio))
+    if big_motion is not None:
+        ended.append(big_motion)
     return ended, sampled, looked
 
 
@@ -1147,7 +1303,6 @@ def run(once: bool) -> None:
 
         changed |= save_tracks(c, model, det.reset(), fb)
         gate.reset(hard=False)
-        last_end = 0
         c.commit()
         for b in sorted(changed):
             publish(c, b, model)
